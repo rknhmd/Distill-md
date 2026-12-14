@@ -4,6 +4,105 @@ All notable changes to Distill.md are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.2.0] - 2026-12-14
+
+Scanned and image-only PDFs: words drawn as pictures are now OCR'd, and
+OCR'd pages keep their paragraphs, headings, lists, and tables.
+
+### Added
+- **Tables on OCR'd PDF pages become Markdown tables.** The text of
+  scanned and image-only pages is still read by the same recognizer as
+  in 2.1.1; Vision's document recognition runs alongside it only to find
+  tables. Before a table is emitted, strict checks reject anything that
+  is really a form, side-by-side lists, a contents page, wrapped prose,
+  or a table whose columns Vision merged, and its cells are checked
+  against the recognizer's independent reading of the same lines, so a
+  table missing more than 15% of their words is rejected. Rejected
+  tables stay plain lines as before, except that a form is read across,
+  each label followed by its value. Empty cells and
+  short cells read in the wrong script (an acronym under a watermark)
+  get a second, closer read. A table is placed where it sits on the
+  page, even when Vision lists the text below it (its caption, the next
+  section) first.
+- **OCR'd pages keep their paragraphs, headings, and lists.** Vision
+  returns one line per printed line, so OCR'd text used to break after
+  every line, mid-sentence. A layout pass now rebuilds the structure
+  from the line boxes, on OCR'd pages only:
+  - wrapped lines are joined into paragraphs, and line-end hyphens are
+    removed only when the joined word is a real word;
+  - numbered section titles ("3-1 …", "IV. RESULTS") and title-size
+    text become headings;
+  - bullets become nested Markdown lists;
+  - page numbers, running headers and footers, and diagonal watermarks
+    are dropped, including the stray piece of a watermark that OCR
+    sometimes reads on its own (a slanted "SPEC" of "SPECIMEN");
+  - double-spaced documents, two-column pages, right-to-left text, and
+    CJK text are handled;
+  - scans whose text runs sideways or upside down (a landscape page
+    scanned sideways, a page given the wrong rotation) are turned
+    upright first, so their lines are laid out like any other page.
+  Bullets and page numbers that Vision misses are taken from the page's
+  own text layer. Text PDFs are unaffected.
+
+### Fixed
+- **PDFs whose words are drawn as pictures are now OCR'd.** Some
+  producers (e.g. Word, when a font's licence forbids embedding) paint
+  every word as a small stencil image. Those pages carry only page
+  numbers and bullets as real text, which could be long enough to skip
+  OCR, so the words were lost. Distill now counts such word images per
+  page and OCRs the page when there are at least as many of them as real
+  words, keeping the OCR text only if it reads more words than the text
+  layer. Text PDFs are unaffected: apart from the U+FFFC fix below, every
+  text PDF tested converts byte-identically to 2.1.1. (A text page is only reconsidered when it
+  paints at least 5 word-sized stencil images and has no more real words
+  than that, and its text is replaced only if OCR reads more words.)
+- Stray object-replacement characters (U+FFFC) no longer appear in PDF
+  output. PDFKit inserts one for every picture in a tagged PDF; they
+  also let near-empty pages skip OCR.
+- PDF image extraction skips page backgrounds and other decoration the
+  PDF marks as an artifact (one document linked the same background 21
+  times), skips invisible images, and keeps transparency: images with a
+  soft mask are saved as PNGs with an alpha channel instead of on a
+  solid black background. An image whose soft mask can't be applied
+  exactly (a mask of a different size or bit depth, JPEG-encoded, or
+  with /Decode) is now skipped; 2.1.1 saved it without transparency.
+- Image extraction no longer crashes on a PDF whose image claims an
+  impossibly large size (2.1.1 did). PDF pages are also scanned with
+  hard limits now, so a malformed or hostile file (self-invoking forms,
+  millions of nested states) can't crash or stall the conversion.
+
+### Changed
+- OCR renders pages at 216 dpi (was 180) in a colour-aware greyscale, so
+  small type and light or coloured text read more reliably.
+- The `distill` CLI, the MCP server, and the DistillCore engine now
+  require macOS 26.5, like the app. In 2.1.1 the bundled CLI still ran
+  on macOS 15 when launched directly, even though the app didn't; CLI or
+  MCP users on macOS 15 to 26.4 should stay on 2.1.1.
+
+### Known limitations
+- **OCR can't produce `±`, `²` or `µ`.** They're outside Vision's
+  character set, so "±5 MHz" comes out as "+5 MHz" (or "#5", "÷5") and
+  "dBm/m²" as "dBm/m". Sometimes the sign becomes a digit instead
+  ("±10 MHz" as "110 MHz"), which looks like a real value, so check
+  OCR'd offsets and tolerances against the source. Distill doesn't
+  guess them back: any rule that did would also rewrite genuine "+" and
+  "#" text.
+- **Tables Vision doesn't detect stay one cell per line.** Their cells
+  come out column by column, a one-character cell can be lost, and the
+  caption can land between columns, so read such a table against the
+  source. (In the failing document, 2 of its 7 numbered tables.)
+- **Other OCR misreads remain**, as Vision reads them: a digit 1 as the
+  letter I in short codes ("PNC1" as "PNCI"), and a comma as a full stop.
+  The new 216 dpi render reads scans better overall (word recall 0.827
+  vs 0.821 per page across 55 test scans), but individual pages can
+  still come out worse: the harness's tiny 4-line test scan now loses
+  the first letter of two lines on every run ("First" as "irst").
+- On a page turned upright, a page number printed in the page's
+  original direction is kept as a line.
+- **The first OCR after installing can take a minute or more** while
+  macOS prepares Vision's models (55-61 s measured for a new binary);
+  later conversions take about a third of a second per page.
+
 ## [2.1.1] - 2026-11-07
 
 Polish release: the product is now named Distill.md, clean builds are

@@ -1,9 +1,10 @@
-// Version.xcconfig — the single source of truth for both builds.
+// Version.xcconfig — the single source of truth for every version number.
 //
-// The App Store requires CFBundleVersion to increase monotonically, and
-// the Direct and MAS builds must never disagree about what version they
-// are. Every target inherits these through the project-level build
-// configurations, so bumping a release means editing exactly one file.
+// CFBundleVersion must increase with every release, and the app, the
+// Quick Action, and the bundled `distill` CLI must never disagree about
+// what version they are. Every target inherits these through the
+// project-level build configurations, so bumping a release means editing
+// exactly one file.
 
-MARKETING_VERSION = 2.1.1
-CURRENT_PROJECT_VERSION = 6
+MARKETING_VERSION = 2.2.0
+CURRENT_PROJECT_VERSION = 7
