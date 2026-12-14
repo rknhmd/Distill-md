@@ -3,27 +3,19 @@
 //  Distill
 //
 //  Extracts the text layer from PDFs using PDFKit. Pages without a
-//  usable text layer (scans, exported images) fall back to on-device
-//  OCR with the Vision framework — per page, so a mixed document keeps
-//  its real text and only OCRs the scanned pages.
+//  usable text layer (scans, exported images, words painted as images)
+//  fall back to on-device OCR with the Vision framework — per page, so a
+//  mixed document keeps its real text and only OCRs the pages that need
+//  it. PDFPageRoute makes that per-page decision; PDFOCR renders the
+//  page and runs Vision, which also finds tables; OCRLayout
+//  rebuilds paragraphs, headings and lists on the OCR'd pages once the
+//  whole document has been read.
 //
 
 import Foundation
 import PDFKit
-import AppKit
-import Vision
 
 nonisolated struct PDFConverter: MarkdownConverting {
-
-    /// A page whose text layer has fewer characters than this is treated
-    /// as image-only. (Scans often carry a few stray glyphs of "text".)
-    private static let minimumTextLayerLength = 10
-
-    /// OCR rendering scale: points → pixels. 2.5× ≈ 180 DPI, plenty for
-    /// print-size type; the cap keeps poster-sized pages from producing
-    /// gigantic bitmaps.
-    private static let renderScale: CGFloat = 2.5
-    private static let maxRenderDimension: CGFloat = 4000
 
     func convert(fileAt url: URL, options: ConversionOptions) async throws -> ConversionResult {
         guard let document = PDFDocument(url: url) else {
@@ -39,6 +31,12 @@ nonisolated struct PDFConverter: MarkdownConverting {
         let cgDocument = options.extractImages ? CGPDFDocument(url as CFURL) : nil
 
         var pageTexts: [String] = []
+        // OCR'd pages wait for the layout pass, which needs every OCR'd
+        // page before it can lay out any (running footers and page
+        // numbers are found by comparing pages). `ocrSlots[i]` is the
+        // index in pageTexts that ocrPages[i]'s Markdown goes to.
+        var ocrPages: [OCRLayoutPage] = []
+        var ocrSlots: [Int] = []
         for pageIndex in 0..<document.pageCount {
             guard let page = document.page(at: pageIndex) else { continue }
 
@@ -50,7 +48,8 @@ nonisolated struct PDFConverter: MarkdownConverting {
             let layerText = autoreleasepool {
                 Self.cleanPageText(PDFColumnLayout.reorderedText(for: page) ?? page.string ?? "")
             }
-            if layerText.count >= Self.minimumTextLayerLength {
+            let route = PDFPageRoute.choose(layerText: layerText, page: page)
+            if route == .textLayer {
                 pageTexts.append(layerText)
                 continue
             }
@@ -62,13 +61,33 @@ nonisolated struct PDFConverter: MarkdownConverting {
                 }
             }
 
-            // No usable text layer — OCR the rendered page instead.
-            let ocrText = try? await Self.recognizeText(on: page)
-            if let ocrText, !ocrText.isEmpty {
-                pageTexts.append(ocrText)
+            // The words aren't in the text layer — OCR the rendered page.
+            // The route judges the OCR result by its words (lines and
+            // table cells), not by how the page is formatted.
+            let ocrPage = try? await PDFOCR.recognize(page)
+            if let ocrPage, route.accepts(ocrText: ocrPage.fullText) {
+                if OCRLayout.isEnabled {
+                    let size = PDFPageRenderer.renderedSize(of: page)
+                    ocrPages.append(OCRLayoutPage(
+                        number: pageIndex + 1, size: size,
+                        blocks: OCRTextFusion.fuse(ocrPage, with: page, renderedSize: size)
+                    ))
+                    ocrSlots.append(pageTexts.count)
+                    pageTexts.append("")          // filled in after the loop
+                } else {
+                    pageTexts.append(Self.markdown(for: ocrPage))
+                }
             } else if !layerText.isEmpty {
                 pageTexts.append(layerText)   // keep the few real glyphs
             }
+        }
+
+        // Lay out the OCR'd pages. Not through cleanPageText: it trims
+        // each line, which would strip the list indentation. (A page can
+        // come back empty: a paragraph or list that continues from the
+        // page before is written out whole on that page.)
+        for (slot, markdown) in zip(ocrSlots, OCRLayout.markdown(for: ocrPages)) {
+            pageTexts[slot] = markdown
         }
 
         // Per the brief: page images are appended after each page's text
@@ -101,30 +120,25 @@ nonisolated struct PDFConverter: MarkdownConverting {
         )
     }
 
-    // MARK: - OCR fallback
+    // MARK: - OCR output
 
-    private static func recognizeText(on page: PDFPage) async throws -> String {
-        guard let cgImage = renderImage(of: page) else { return "" }
-
-        var request = RecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.automaticallyDetectsLanguage = true
-        request.usesLanguageCorrection = true
-
-        // Vision runs on-device; observations arrive in reading order.
-        let observations = try await request.perform(on: cgImage)
-        let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-        return cleanPageText(lines.joined(separator: "\n"))
-    }
-
-    private static func renderImage(of page: PDFPage) -> CGImage? {
-        let bounds = page.bounds(for: .mediaBox)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-
-        let scale = min(renderScale, maxRenderDimension / max(bounds.width, bounds.height))
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        let image = page.thumbnail(of: size, for: .mediaBox)
-        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    /// An OCR'd page as Markdown without the layout pass (used only when
+    /// OCRLayout.isEnabled is off). Plain lines come out one per line, as
+    /// in 2.1.1 (through cleanPageText); each table is a Markdown table
+    /// with a blank line before and after it, which Markdown needs to see
+    /// a table rather than a paragraph.
+    static func markdown(for ocrPage: OCRPage) -> String {
+        ocrPage.blocks
+            .map { block in
+                switch block {
+                case .lines(let lines):
+                    return cleanPageText(lines.map(\.text).joined(separator: "\n"))
+                case .table(let markdown, _, _):
+                    return markdown
+                }
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
     }
 
     // MARK: - Cleanup
@@ -132,8 +146,11 @@ nonisolated struct PDFConverter: MarkdownConverting {
     /// PDF text extraction tends to leave odd spacing behind. Keep the
     /// cleanup conservative: trim line edges and collapse blank-line runs;
     /// never touch spacing *within* a line (it may be meaningful).
-    private static func cleanPageText(_ text: String) -> String {
-        let lines = text
+    /// Used for text-layer text, and for OCR text only when it skips the
+    /// layout pass (see markdown(for:)): the layout pass's output must
+    /// not go through it, since trimming would strip list indentation.
+    static func cleanPageText(_ text: String) -> String {
+        let lines = removingObjectReplacementCharacters(text)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
             .components(separatedBy: "\n")
@@ -153,5 +170,27 @@ nonisolated struct PDFConverter: MarkdownConverting {
         while cleaned.first?.isEmpty == true { cleaned.removeFirst() }
         while cleaned.last?.isEmpty == true { cleaned.removeLast() }
         return cleaned.joined(separator: "\n")
+    }
+
+    /// PDFKit's page.string puts one U+FFFC (OBJECT REPLACEMENT
+    /// CHARACTER, the slot of an NSTextAttachment) wherever a tagged
+    /// PDF's /Figure paints an image. It never carries text. Left in, it
+    /// leaked into the Markdown and padded near-empty pages past the
+    /// length check (measured: a page holding "8" plus five U+FFFC
+    /// skipped OCR). Removed before the line split, so a line that held
+    /// only U+FFFC collapses like any other blank line.
+    ///
+    /// Only U+FFFC: U+FFFD and private-use characters stay, because some
+    /// fonts map real glyphs there (a formula sheet in the test set draws
+    /// its tall brackets from U+F8EE-U+F8FB).
+    ///
+    /// Also used by the OCR layout pass (OCRBox, OCRTextFusion), whose
+    /// output never goes through cleanPageText.
+    static func removingObjectReplacementCharacters(_ text: String) -> String {
+        let objectReplacement: Unicode.Scalar = "\u{FFFC}"
+        guard text.unicodeScalars.contains(objectReplacement) else { return text }
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: text.unicodeScalars.lazy.filter { $0 != objectReplacement })
+        return String(kept)
     }
 }

@@ -3,7 +3,7 @@
 # The generated files are committed; this script exists so they can be
 # rebuilt or extended deterministically. Requirements: macOS (textutil,
 # sips, cupsfilter), python3, node with `npm i -g pptxgenjs`, Xcode
-# (DEVELOPER_DIR for the swift fixture generator).
+# (DEVELOPER_DIR for the Swift fixture generators).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SAMPLES="$PWD/samples"
@@ -85,6 +85,21 @@ sips -s format jpeg "$BUILD/scan-page.png" --out "$BUILD/photo.jpg" >/dev/null 2
 cupsfilter "$BUILD/photo.jpg" > "$SAMPLES/photo.pdf" 2>/dev/null
 # multi-column fixtures
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift "$TOOLS/gen2col.swift" "$SAMPLES"
+# Raw-PDF generators (byte-for-byte deterministic). Each is compiled with
+# the shared helpers in PDFFixtureKit.swift, so it's built with swiftc
+# rather than run as a one-file script.
+raw_pdf_generator() {
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc -O \
+    -o "$BUILD/$1" "$TOOLS/PDFFixtureKit.swift" "$TOOLS/$1.swift"
+  "$BUILD/$1" "$SAMPLES"
+}
+# words drawn as images (OCR trigger), text-layer guards, image-extraction
+# guards, tables on OCR'd pages, paragraph layout on OCR'd pages,
+# sideways scans, and hostile objects on a text page
+raw_pdf_generator gen-pdf-image-fixtures
+# end to end: a whole document whose words are pictures, and text-layer
+# pages that must never be OCR'd
+raw_pdf_generator gen-textasimage
 
 # ---------- textutil-generated office files ----------
 cat > "$BUILD/office-src.html" <<'EOF'

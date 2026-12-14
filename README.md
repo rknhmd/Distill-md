@@ -66,7 +66,7 @@ extract_images?)` writes the .md and returns its path;
 
 | Format | Fidelity notes |
 | --- | --- |
-| PDF | Text layer via PDFKit; per-page Vision OCR fallback for scans; two-column pages read in correct order (guarded heuristic); embedded images extractable |
+| PDF | Text layer via PDFKit; per-page Vision OCR for scans and for pages whose words are drawn as images, with paragraphs, headings, lists, and tables rebuilt; two-column pages read in correct order (guarded heuristic); embedded images extractable |
 | Word (.docx) | Headings, bold/italic, bullet vs numbered lists, tables, hyperlink URLs, inline images |
 | PowerPoint (.pptx) | One section per slide: title, body bullets, tables (merged cells handled), speaker notes, images |
 | Excel (.xlsx) | Markdown table per sheet; dates/times as ISO 8601 (1900 & 1904 systems); shared/inline strings; formula results |

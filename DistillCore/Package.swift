@@ -9,9 +9,9 @@ import PackageDescription
 let package = Package(
     name: "DistillCore",
     platforms: [
-        // Vision's modern text-recognition API (RecognizeTextRequest)
-        // needs macOS 15; the app itself targets the current SDK.
-        .macOS(.v15),
+        // Same minimum as the app and the `distill` CLI. Vision's
+        // RecognizeDocumentsRequest (tables on OCR'd pages) needs macOS 26.
+        .macOS("26.5"),
     ],
     products: [
         .library(name: "DistillCore", targets: ["DistillCore"]),

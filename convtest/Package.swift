@@ -7,7 +7,7 @@
 import PackageDescription
 let package = Package(
     name: "convtest",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS("26.5")],
     dependencies: [
         .package(path: "../DistillCore"),
     ],
