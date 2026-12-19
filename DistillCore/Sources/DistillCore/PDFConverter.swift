@@ -9,7 +9,9 @@
 //  it. PDFPageRoute makes that per-page decision; PDFOCR renders the
 //  page and runs Vision, which also finds tables; OCRLayout
 //  rebuilds paragraphs, headings and lists on the OCR'd pages once the
-//  whole document has been read.
+//  whole document has been read. PDFInkCensus spots OCR'd pages that are
+//  handwriting drawn as vector ink: their hand-drawn bullets are read by
+//  geometry.
 //
 
 import Foundation
@@ -68,9 +70,17 @@ nonisolated struct PDFConverter: MarkdownConverting {
             if let ocrPage, route.accepts(ocrText: ocrPage.fullText) {
                 if OCRLayout.isEnabled {
                     let size = PDFPageRenderer.renderedSize(of: page)
+                    // Handwriting? Judged from the content stream (a few
+                    // ms; only for pages whose OCR text is kept).
+                    let isHandwritten = autoreleasepool {
+                        page.pageRef.map { PDFInkCensus.scan($0).isHandwritten } ?? false
+                    }
                     ocrPages.append(OCRLayoutPage(
                         number: pageIndex + 1, size: size,
-                        blocks: OCRTextFusion.fuse(ocrPage, with: page, renderedSize: size)
+                        blocks: OCRTextFusion.fuse(ocrPage, with: page, renderedSize: size),
+                        figureBoxes: OCRFigureLayout.isEnabled
+                            ? OCRTextFusion.figureBoxes(of: page, renderedSize: size) : [],
+                        isHandwritten: isHandwritten
                     ))
                     ocrSlots.append(pageTexts.count)
                     pageTexts.append("")          // filled in after the loop

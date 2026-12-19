@@ -107,8 +107,9 @@ struct WordBitmap {
 /// for its restricted-font word runs, and OCR reads it reliably.
 let wordImageDPI: CGFloat = 200
 
-func rasterise(_ text: String, size: CGFloat = 11, bold: Bool = false) -> WordBitmap {
-    let font = CTFontCreateWithName((bold ? "Helvetica-Bold" : "Helvetica") as CFString, size, nil)
+/// `face` names another font (bold is then ignored); Helvetica otherwise.
+func rasterise(_ text: String, size: CGFloat = 11, bold: Bool = false, face: String? = nil) -> WordBitmap {
+    let font = CTFontCreateWithName((face ?? (bold ? "Helvetica-Bold" : "Helvetica")) as CFString, size, nil)
     let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
         kCTFontAttributeName as NSAttributedString.Key: font,
         kCTForegroundColorFromContextAttributeName as NSAttributedString.Key: true,

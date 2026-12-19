@@ -24,6 +24,8 @@
 //           the form-label guard must veto
 //   ocrlayout.pdf, ocrlayout-double.pdf — paragraph structure on OCR'd
 //     pages (see makeOCRLayoutPDF).
+//   ocroutline.pdf — numbered sections that only the document's clause
+//     outline confirms (see makeOCROutlinePDF).
 //   ocrsideways.pdf — scans whose text runs sideways (see
 //     makeOCRSidewaysPDF). Must keep every line.
 //   pdfhostile.pdf — a text page painting objects with hostile sizes and
@@ -564,13 +566,19 @@ func makeOCRLayoutPDF(name: String, doubleSpaced: Bool) {
         },
     ]
 
+    // The double-spaced variant needs only its first page: the adaptive
+    // pitch is learned from that page's 7 certainly-wrapped line pairs.
+    writeScannedPDF(doubleSpaced ? Array(scans.prefix(1)) : scans, name: name)
+}
+
+/// A PDF of 4-bit grey scans, one per page, each with its page number as
+/// the page's only real text (so every page is OCR'd).
+func writeScannedPDF(_ scans: [(width: Int, height: Int, pixels: [UInt8])], name: String) {
     let pdf = PDFWriter()
     let catalog = pdf.reserve(), pages = pdf.reserve()
     let font = pdf.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
     var pageObjects: [Int] = []
-    // The double-spaced variant needs only its first page: the adaptive
-    // pitch is learned from that page's 7 certainly-wrapped line pairs.
-    for (index, scan) in (doubleSpaced ? Array(scans.prefix(1)) : scans).enumerated() {
+    for (index, scan) in scans.enumerated() {
         let image = pdf.add("<< /Type /XObject /Subtype /Image /Width \(scan.width) /Height \(scan.height) "
             + "/ColorSpace /DeviceGray /BitsPerComponent 4 /Filter /FlateDecode >>", stream: flate(fourBit(scan.pixels, width: scan.width)))
         // The page's only real text: its number, so the page is OCR'd.
@@ -584,6 +592,51 @@ func makeOCRLayoutPDF(name: String, doubleSpaced: Bool) {
     pdf.set(pages, "<< /Type /Pages /Kids [\(pageObjects.map { "\($0) 0 R" }.joined(separator: " "))] /Count \(pageObjects.count) >>")
     pdf.set(catalog, "<< /Type /Catalog /Pages \(pages) 0 R >>")
     pdf.write(root: catalog, to: outDir.appendingPathComponent(name))
+}
+
+// MARK: - ocroutline.pdf
+
+// Numbered sections that only the document's clause outline confirms
+// (OCRDocumentOutline): one scanned page, laid out like ocrlayout.pdf,
+// with every title in bold at body-ish size.
+//   "1- Overview"         numbered "1-" (no period) and no sub-clause of
+//                         its own: a heading as the sibling of "2-"
+//   "2- Borrowing Rules"  confirmed by its first sub-clause "2-1"
+//   "2-1 Each member..."  a clause: stays a paragraph
+//   "2-2 Opening Hours and Holiday Closures of the Store Room Behind
+//    the Hall"            13 words, over 60% of the text width: past the
+//                         plain heading gates, a heading because "2-2-1"
+//                         follows
+//   "3- 24 Hour Lockers"  a title that starts with a digit, confirmed by
+//                         its "3-1"
+//   "(a) ...?" / "(b) ..." a question part ending in "?" a few points
+//                         short of the margin, the next part one line
+//                         below: two items, not one
+// 2.2.0 got only the clause and the "2-" heading's neighbours right.
+func makeOCROutlinePDF() {
+    let scan = scannedPage(leading: 4) { page in
+        page.text("1- Overview", x: 50, top: 72, width: 300, size: 12, bold: true)
+        page.text("This note explains how members borrow tools from the library, how long each loan may last, and when the store room is open. It replaces the older notice pinned beside the entrance and applies to every loan made after the spring meeting of the committee.",
+                  x: 70, top: 100, width: 492, justified: true)
+        page.text("2- Borrowing Rules", x: 50, top: 175, width: 300, size: 12, bold: true)
+        page.text("2-1", x: 60, top: 203, width: 30)
+        page.text("Each member may borrow up to three tools at a time for a period of seven days, and a loan may be renewed once if no other member has reserved the same tool.",
+                  x: 95, top: 203, width: 467, justified: true)
+        page.text("2-2", x: 60, top: 258, width: 30)
+        page.text("Opening Hours and Holiday Closures of the Store Room Behind the Hall", x: 95, top: 258, width: 467, bold: true)
+        page.text("2-2-1", x: 60, top: 286, width: 34)
+        page.text("The store room opens on Tuesday and Thursday evenings and on Saturday mornings, and it stays closed on public holidays and during the last two weeks of the year.",
+                  x: 95, top: 286, width: 467, justified: true)
+        page.text("3- 24 Hour Lockers", x: 50, top: 345, width: 300, size: 12, bold: true)
+        page.text("3-1", x: 60, top: 373, width: 30)
+        page.text("Reserved tools can be collected at any hour from the steel lockers beside the main entrance, using the code sent to the member by email on the day before.",
+                  x: 95, top: 373, width: 467, justified: true)
+        page.text("(a) Should the store also open on Sunday mornings for members who work long hours in the week?",
+                  x: 70, top: 430, width: 492)
+        page.text("(b) Would you volunteer for one of the new Sunday shifts if they were added next year?",
+                  x: 70, top: 448, width: 492)
+    }
+    writeScannedPDF([scan], name: "ocroutline.pdf")
 }
 
 // MARK: - ocrsideways.pdf
@@ -722,6 +775,7 @@ enum PDFImageFixtures {
         makeOCRTablesPDF()
         makeOCRLayoutPDF(name: "ocrlayout.pdf", doubleSpaced: false)
         makeOCRLayoutPDF(name: "ocrlayout-double.pdf", doubleSpaced: true)
+        makeOCROutlinePDF()
         makeOCRSidewaysPDF()
         makeHostilePDF()
     }

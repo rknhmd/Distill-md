@@ -25,6 +25,12 @@ nonisolated struct OCRLayoutPage: Sendable {
     /// Vision's order) with the uncovered text-layer lines fused in at
     /// the end (OCRTextFusion).
     var blocks: [OCRBlock]
+    /// The page's tagged figures (OCRTextFusion.figureBoxes): normalized,
+    /// bottom-left origin, like OCRLine.box. Empty on untagged pages.
+    var figureBoxes: [CGRect] = []
+    /// The page is handwriting drawn as vector ink (PDFInkCensus): its
+    /// hand-drawn bullets are recovered by geometry (OCRHandDrawnBullets).
+    var isHandwritten = false
 }
 
 /// A recognised line in page points, top-left origin.

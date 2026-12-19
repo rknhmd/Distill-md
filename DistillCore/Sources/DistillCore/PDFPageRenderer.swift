@@ -21,6 +21,13 @@ nonisolated struct PDFRenderSettings: Sendable {
         /// 8-bit grey with light, saturated colours darkened so they keep
         /// contrast (see `PDFPageRenderer.colourAwareGray`).
         case colourAwareGray
+        /// 8-bit grey, plain luma turned negative: light text on a dark
+        /// page becomes dark text on light paper (see OCRDarkPage).
+        /// Plain luma, because colourAwareGray darkens light colours,
+        /// which on a dark page takes contrast away (measured: a cover's
+        /// cyan date stands 172 grey levels above its navy background in
+        /// plain luma, 85 in colourAwareGray).
+        case invertedLuma
     }
 
     /// Pixels per PDF point (1 pt = 1/72 inch, so 3.0 = 216 dpi).
@@ -109,12 +116,18 @@ nonisolated enum PDFPageRenderer {
         case .rgb:
             return canvas.makeImage()
         case .colourAwareGray:
-            return grayImage(from: canvas)
+            return grayImage(from: canvas, level: colourAwareGray)
+        case .invertedLuma:
+            return grayImage(from: canvas) { red, green, blue in
+                255 - UInt8((299 * Int(red) + 587 * Int(green) + 114 * Int(blue)) / 1000)
+            }
         }
     }
 
-    /// Converts the RGBX canvas into a one-channel 8-bit grey image.
-    private static func grayImage(from canvas: CGContext) -> CGImage? {
+    /// Converts the RGBX canvas into a one-channel 8-bit grey image,
+    /// `level` giving each pixel's grey from its red, green and blue.
+    private static func grayImage(from canvas: CGContext,
+                                  level: (UInt8, UInt8, UInt8) -> UInt8) -> CGImage? {
         let width = canvas.width, height = canvas.height
         guard let pixels = canvas.data,
               let gray = CGContext(
@@ -130,9 +143,7 @@ nonisolated enum PDFPageRenderer {
             let sourceRow = source + y * canvas.bytesPerRow
             let destinationRow = destination + y * gray.bytesPerRow
             for x in 0..<width {
-                destinationRow[x] = colourAwareGray(
-                    red: sourceRow[4 * x], green: sourceRow[4 * x + 1], blue: sourceRow[4 * x + 2]
-                )
+                destinationRow[x] = level(sourceRow[4 * x], sourceRow[4 * x + 1], sourceRow[4 * x + 2])
             }
         }
         return gray.makeImage()

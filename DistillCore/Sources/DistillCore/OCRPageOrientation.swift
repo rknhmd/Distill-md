@@ -77,7 +77,9 @@ nonisolated enum OCRPageOrientation {
         }
         // A quarter turn swaps the page's width and height.
         let size = rotation == .halfTurn ? page.size : CGSize(width: page.size.height, height: page.size.width)
-        return OCRLayoutPage(number: page.number, size: size, blocks: blocks)
+        return OCRLayoutPage(number: page.number, size: size, blocks: blocks,
+                             figureBoxes: page.figureBoxes.map { turned($0, by: rotation) },
+                             isHandwritten: page.isHandwritten)
     }
 
     /// Which way the page's text runs, by a character-weighted vote of

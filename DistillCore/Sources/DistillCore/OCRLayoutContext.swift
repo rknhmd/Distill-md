@@ -73,6 +73,38 @@ nonisolated struct OCRDocumentContext: Sendable {
     /// or more (sideways labels, diagram and handwriting debris) have
     /// letters at most 1.2x body height.
     static let watermarkMinimumGlyphHeightInBodyLines: CGFloat = 2.5
+    /// A watermark is stamped at the same place on every page, so a line
+    /// that doesn't run upright, with display-size letters nearly as tall
+    /// as a watermark's (its ink is the watermark's letters), lying inside
+    /// the box of that watermark as found on another page (this share of
+    /// its area or more), is a scrap of it, whatever Vision read and
+    /// however it turned it. Measured on the 66-page document whose words
+    /// are images: Vision read the first two letters of its diagonal
+    /// watermark on one page sideways (90°, so not slanted) as a Cyrillic
+    /// letter and a digit, letters 6.5x body height and 0.92x those of the
+    /// watermark word found whole on 5 other pages, wholly inside its box;
+    /// the watermark's own words on its blank page, 1.0x. With half as
+    /// tall, sideways display words set across the band in two thirds of
+    /// the watermark's letter size were dropped too.
+    /// Upright display-size text (a cover title under a watermark) is
+    /// never a scrap. Nor is sideways text away from the watermark's own
+    /// band: a diagonal watermark's upright box covers most of the page,
+    /// so a scrap's centre must also lie within this many of the
+    /// watermark's letter heights of its centre line. Measured: the
+    /// scraps on that document lie 0.01-0.1 letter heights from it; a
+    /// sideways section title in the margin of a synthetic page under a
+    /// diagonal watermark, 1.2 and more.
+    /// And a scrap lies along the band, not across it: both ends of its
+    /// own centre line lie within the second distance of the watermark's
+    /// (its ink is the watermark's, whose letters stand within half a
+    /// letter height of that line). Measured: the scrap's ends lie 0.23-
+    /// 0.47 letter heights from it; a 48 pt title set sideways up the
+    /// middle of a synthetic page under a diagonal watermark, its centre
+    /// 0.24 from the line, reaches 0.98-1.47 at its ends.
+    static let watermarkScrapMinimumOverlap: CGFloat = 0.8
+    static let watermarkScrapMinimumGlyphRatio: CGFloat = 0.8
+    static let watermarkScrapMaximumDistance: CGFloat = 0.5
+    static let watermarkScrapMaximumEndDistance: CGFloat = 0.6
 
     /// Two lines are a paragraph break when their centres are more than
     /// this many body-line heights apart. Measured on the failing
@@ -91,9 +123,20 @@ nonisolated struct OCRDocumentContext: Sendable {
     /// to judge from.
     static let minimumWrappedPairs = 5
 
-    /// Lines the language recogniser reads to pick the hyphenation
-    /// lexicon. 400 lines is plenty for a confident guess and keeps it fast.
-    static let languageSampleLines = 400
+    /// The hyphenation lexicon's language is voted on by up to this many
+    /// lines of at least minimumBodyLineLength characters, taken evenly
+    /// from the whole document, each judged on its own.
+    /// NLLanguageRecognizer judges a string by its opening words (measured:
+    /// one French sentence followed by 16 English ones reads as French
+    /// with probability 1.0), so the earlier single sample of the first
+    /// 400 lines was decided by the document's first line or two. On a
+    /// 66-page English consultation whose words are images, those came
+    /// from its version table and read as French, so the English lexicon
+    /// was never used; the vote reads it as English. 40 lines take about
+    /// 25 ms (one recogniser call each), and only a document with a
+    /// line-end hyphen to judge runs the vote; 200 lines gave the same
+    /// answer on the documents measured.
+    static let languageSampleLines = 40
 
     // MARK: - Facts
 
@@ -108,6 +151,9 @@ nonisolated struct OCRDocumentContext: Sendable {
     var runningHeaderKeys: Set<String> = []
     /// Furniture keys of diagonal text repeated across pages.
     var watermarkKeys: Set<String> = []
+    /// Every watermark line found by its shape (isWatermarkByShape), and
+    /// where it sits (see watermarkScrapMinimumOverlap).
+    var watermarkFootprints: [OCRWatermarkFootprint] = []
     /// Every word (lowercased, hyphens kept) and how often it appears.
     var vocabulary: [String: Int] = [:]
     /// Words formed by joining a line-end hyphenation ("regu-" +
@@ -116,6 +162,8 @@ nonisolated struct OCRDocumentContext: Sendable {
     /// Paragraph-break threshold in body-line heights (see
     /// defaultParagraphPitch).
     var paragraphPitch: CGFloat = defaultParagraphPitch
+    /// Which clause numbers head a section, and misread numbers put right.
+    var outline = OCRDocumentOutline()
 
     // MARK: - Building
 
@@ -131,6 +179,7 @@ nonisolated struct OCRDocumentContext: Sendable {
         }
         let linesByPage = runsByPage.map { $0.flatMap { $0 } }
         let allLines = linesByPage.flatMap { $0 }
+        context.outline = OCRDocumentOutline.build(allLines.map { ($0.page, $0.text) })
 
         // Body size: the median of long, upright lines.
         let body = allLines.filter { $0.text.count >= minimumBodyLineLength && !$0.isRotated }
@@ -162,6 +211,15 @@ nonisolated struct OCRDocumentContext: Sendable {
             rotatedPages[furnitureKey(line.text), default: []].insert(line.page)
         }
         context.watermarkKeys = Set(rotatedPages.filter { $0.value.count >= watermarkMinimumPages }.keys)
+        for (page, lines) in zip(pages, linesByPage) {
+            for line in lines where context.isWatermarkByShape(line, pageHeight: page.size.height) {
+                guard let glyphHeight = line.glyphHeight, let angle = line.angle else { continue }   // no outline
+                context.watermarkFootprints.append(OCRWatermarkFootprint(
+                    page: page.number, pageSize: page.size,
+                    box: CGRect(x: line.x0, y: line.top, width: line.width, height: line.height),
+                    glyphHeight: glyphHeight, angle: angle))
+            }
+        }
 
         // Dehyphenation evidence: the document's own words (tables
         // included), plus the language lexicon's verdict on each joined
@@ -173,7 +231,7 @@ nonisolated struct OCRDocumentContext: Sendable {
             }
         }
         context.lexiconWords = lexiconWords(candidates: hyphenationCandidates(runsByPage),
-                                            sample: allLines.prefix(languageSampleLines).map(\.text))
+                                            lines: allLines.map(\.text))
 
         if let pitch = wrappedLinePitch(runsByPage, bodyHeight: context.bodyHeight) {
             context.paragraphPitch = max(defaultParagraphPitch, wrappedPitchHeadroom * pitch)
@@ -247,16 +305,8 @@ nonisolated struct OCRDocumentContext: Sendable {
     /// comes from isolatedMarginLines; only those lines can be page
     /// numbers or running headers, so a number in mid-page is never
     /// touched.
-    func isFurniture(_ line: OCRBox, pageHeight: CGFloat, isIsolatedMarginLine: Bool) -> Bool {
-        if line.isRotatedDiagonally
-            && (line.height >= Self.watermarkMinimumHeightFraction * pageHeight
-                || watermarkKeys.contains(Self.furnitureKey(line.text))) {
-            return true
-        }
-        let hasDisplaySizeLetters = line.glyphHeight.map {
-            $0 >= Self.watermarkMinimumGlyphHeightInBodyLines * bodyHeight
-        } ?? false
-        if line.isSlanted && hasDisplaySizeLetters {
+    func isFurniture(_ line: OCRBox, pageSize: CGSize, isIsolatedMarginLine: Bool) -> Bool {
+        if isWatermarkByShape(line, pageHeight: pageSize.height) || isWatermarkScrap(line, pageSize: pageSize) {
             return true
         }
         guard isIsolatedMarginLine else { return false }
@@ -266,17 +316,81 @@ nonisolated struct OCRDocumentContext: Sendable {
         return runningHeaderKeys.contains(Self.furnitureKey(line.text))
     }
 
-    /// The number a page-number line prints: "12", "(12)", "- 12 -",
-    /// "Page 12 of 40", "12 / 40", or a circled digit "⑫".
-    static func pageNumberValue(_ text: String) -> Int? {
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        let scalars = trimmed.unicodeScalars
-        if scalars.count == 1, let scalar = scalars.first, (0x2460...0x2473).contains(scalar.value) {
-            return Int(scalar.value - 0x2460) + 1          // ① ... ⑳
+    /// A watermark recognised by its own shape: a huge or repeated
+    /// diagonal line, or a slanted one with display-size letters.
+    func isWatermarkByShape(_ line: OCRBox, pageHeight: CGFloat) -> Bool {
+        if line.isRotatedDiagonally
+            && (line.height >= Self.watermarkMinimumHeightFraction * pageHeight
+                || watermarkKeys.contains(Self.furnitureKey(line.text))) {
+            return true
         }
-        guard let match = OCRLayoutPatterns.pageNumber.firstMatch(in: trimmed),
-              let number = Range(match.range(at: 1), in: trimmed) else { return nil }
-        return Int(trimmed[number])
+        return line.isSlanted && hasDisplaySizeLetters(line)
+    }
+
+    /// A piece of a watermark that another page shows by its shape (see
+    /// watermarkScrapMinimumOverlap): inside its box and on its band.
+    /// Only lines with an outline qualify: it gives both the angle and
+    /// the letter size.
+    func isWatermarkScrap(_ line: OCRBox, pageSize: CGSize) -> Bool {
+        guard hasDisplaySizeLetters(line), let glyphHeight = line.glyphHeight,
+              let angle = line.angle, abs(angle) >= OCRBox.minimumRotationDegrees,
+              line.width > 0, line.height > 0 else { return false }
+        let box = CGRect(x: line.x0, y: line.top, width: line.width, height: line.height)
+        // The ends of the line's centre line: its upright box holds the
+        // line's length along its angle and its letters' height across.
+        let radians = angle * .pi / 180
+        let sine = abs(sin(radians)), cosine = abs(cos(radians))
+        let length = max(0, sine >= cosine ? (line.height - glyphHeight * cosine) / sine
+                                           : (line.width - glyphHeight * sine) / cosine)
+        let ends = [-0.5, 0.5].map { (side: CGFloat) in
+            CGPoint(x: box.midX + side * length * cos(radians), y: box.midY - side * length * sin(radians))
+        }
+        return watermarkFootprints.contains { footprint in
+            guard footprint.page != line.page,
+                  abs(footprint.pageSize.width - pageSize.width) <= 1,
+                  abs(footprint.pageSize.height - pageSize.height) <= 1,
+                  glyphHeight >= Self.watermarkScrapMinimumGlyphRatio * footprint.glyphHeight else { return false }
+            let overlap = footprint.box.intersection(box)
+            return !overlap.isNull
+                && overlap.width * overlap.height >= Self.watermarkScrapMinimumOverlap * box.width * box.height
+                && footprint.distanceFromCentreLine(CGPoint(x: box.midX, y: box.midY))
+                    <= Self.watermarkScrapMaximumDistance * footprint.glyphHeight
+                && ends.allSatisfy {
+                    footprint.distanceFromCentreLine($0) <= Self.watermarkScrapMaximumEndDistance * footprint.glyphHeight
+                }
+        }
+    }
+
+    /// Letters at least watermarkMinimumGlyphHeightInBodyLines tall.
+    private func hasDisplaySizeLetters(_ line: OCRBox) -> Bool {
+        line.glyphHeight.map { $0 >= Self.watermarkMinimumGlyphHeightInBodyLines * bodyHeight } ?? false
+    }
+
+    /// The number a page-number line prints: "12", "(12)", "- 12 -",
+    /// "Page 12 of 40", "12 / 40", or a circled number "⑫".
+    ///
+    /// Circled numbers, fullwidth digits and fullwidth brackets count as
+    /// the ASCII they stand for, so a number printed in a circle that
+    /// Vision read part circled, part plain is still recognised.
+    /// Measured on the 66-page document whose words are images: one
+    /// page's circled two-digit number came out as a circled digit, a
+    /// plain digit and a fullwidth ")", and stayed in the text.
+    static func pageNumberValue(_ text: String) -> Int? {
+        var plain = ""
+        for scalar in text.trimmingCharacters(in: .whitespaces).unicodeScalars {
+            switch scalar.value {
+            case 0x2460...0x2473: plain += String(scalar.value - 0x2460 + 1)     // ① ... ⑳
+            case 0x3251...0x325F: plain += String(scalar.value - 0x3251 + 21)    // ㉑ ... ㉟
+            case 0x32B1...0x32BF: plain += String(scalar.value - 0x32B1 + 36)    // ㊱ ... ㊿
+            case 0xFF10...0xFF19: plain += String(scalar.value - 0xFF10)         // ０ ... ９
+            case 0xFF08: plain += "("
+            case 0xFF09: plain += ")"
+            default: plain.unicodeScalars.append(scalar)
+            }
+        }
+        guard let match = OCRLayoutPatterns.pageNumber.firstMatch(in: plain),
+              let number = Range(match.range(at: 1), in: plain) else { return nil }
+        return Int(plain[number])
     }
 
     /// Lowercased text with digit runs replaced by "#" and spaces
@@ -346,13 +460,29 @@ nonisolated struct OCRDocumentContext: Sendable {
     /// NLEmbedding's English vocabulary has 57,171 words and loads in
     /// about 10 ms (measured); languages without an embedding get no
     /// lexicon, which keeps every hyphen (the safe default).
-    private static func lexiconWords(candidates: Set<String>, sample: [String]) -> Set<String> {
+    private static func lexiconWords(candidates: Set<String>, lines: [String]) -> Set<String> {
         guard !candidates.isEmpty else { return [] }      // skip loading the lexicon
-        let recognizer = NLLanguageRecognizer()
-        recognizer.processString(sample.joined(separator: " "))
-        guard let language = recognizer.dominantLanguage,
+        guard let language = dominantLanguage(of: lines),
               let lexicon = NLEmbedding.wordEmbedding(for: language) else { return [] }
         return candidates.filter { lexicon.contains($0) }
+    }
+
+    /// The language most of the document is written in: each sampled
+    /// line (see languageSampleLines) votes for its own language, weighted
+    /// by its length. Ties go to the language whose code sorts first, so
+    /// the answer never depends on dictionary order.
+    static func dominantLanguage(of lines: [String]) -> NLLanguage? {
+        let long = lines.filter { $0.count >= minimumBodyLineLength }
+        guard !long.isEmpty else { return nil }
+        let step = (long.count + languageSampleLines - 1) / languageSampleLines
+        let recognizer = NLLanguageRecognizer()
+        var votes: [NLLanguage: Int] = [:]
+        for index in stride(from: 0, to: long.count, by: step) {
+            recognizer.reset()
+            recognizer.processString(long[index])
+            if let language = recognizer.dominantLanguage { votes[language, default: 0] += long[index].count }
+        }
+        return votes.max { a, b in a.value != b.value ? a.value < b.value : a.key.rawValue > b.key.rawValue }?.key
     }
 
     // MARK: - Line spacing
@@ -373,5 +503,28 @@ nonisolated struct OCRDocumentContext: Sendable {
         }
         guard pitches.count >= minimumWrappedPairs else { return nil }
         return OCRLayoutHelpers.median(pitches)
+    }
+}
+
+/// A watermark line found by its shape: its page, the page's size, its
+/// box in page points (top-left origin, like OCRBox) and the height of
+/// its letters.
+nonisolated struct OCRWatermarkFootprint: Sendable {
+    var page: Int
+    var pageSize: CGSize
+    var box: CGRect
+    var glyphHeight: CGFloat
+    /// The watermark's baseline angle (OCRBox.angle).
+    var angle: CGFloat
+
+    /// How far `point` (page points, top-left origin) lies from the
+    /// watermark's centre line: the line through the middle of its box
+    /// at its angle. Its letters lie within half a letter height of it.
+    func distanceFromCentreLine(_ point: CGPoint) -> CGFloat {
+        let radians = angle * .pi / 180
+        // The angle is counter-clockwise with y up; here y runs down.
+        let direction = CGVector(dx: cos(radians), dy: -sin(radians))
+        let dx = point.x - box.midX, dy = point.y - box.midY
+        return abs(dx * direction.dy - dy * direction.dx)
     }
 }

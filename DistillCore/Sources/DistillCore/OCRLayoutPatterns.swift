@@ -59,12 +59,30 @@ nonisolated enum OCRLayoutPatterns {
     /// number) and "3.5 GHz" (a decimal) are not items.
     static let numberedItem = compile(#"(?:\(?\d{1,3}[.)\-]|\(?[a-z][.)]|\([ivx]{1,4}\)|[ivx]{1,4}[.)])\s*(?=[^\d\s.\-)])"#)
 
+    /// The start of a numbered clause that numberedItem leaves out: a
+    /// multi-level number ("4-12 Term", "4-2-7-1 The", "4.2.1 Fees"; a
+    /// dotted one needs three levels, so "3.5 GHz" is not one) or a
+    /// capital letter ("C. Ferry", "(B) Route"; the space after it keeps
+    /// "U.S." out). Used with prefixMatch, by the join ladder only.
+    static let clauseStart = compile(#"(?:\d{1,3}(?:-\d{1,3})+|\d{1,3}(?:\.\d{1,3}){2,}|\(?[A-Z][.)])\s+(?=\S)"#)
+
     // MARK: Headings
 
-    /// A section number and the capitalised title after it: "8. Storage",
-    /// "8-2 Storage", "8.2.1) Storage". Group 1 is the number ("8-2"),
-    /// group 2 the trailing "." or ")" if any.
-    static let sectionNumber = compile(#"(\d{1,2}(?:[.\-]\d{1,2}){0,4})([.)])?\s+(?=[A-Z])"#)
+    /// A section number and the title after it: "8. Storage", "8-2
+    /// Storage", "8.2.1) Storage", "2- Terms", "5- 60 GHz band".
+    /// Group 1 is the number ("8-2"), group 2 the trailing ".", ")" or
+    /// "-" if any. The title starts with a capital or a digit; a digit, or
+    /// a "-" after the number, only counts where the document's outline
+    /// backs the number (OCRBlockClassifier.numberedHeadingLevel).
+    static let sectionNumber = compile(#"(\d{1,2}(?:[.\-]\d{1,2}){0,4})([.)\-])?\s+(?=[A-Z0-9])"#)
+
+    /// A clause number at the start of a line, as the document outline
+    /// reads it (OCRDocumentOutline): "4-2-7" or "8.2", alone or before
+    /// text, or "2-" or "3." before text. Group 1 is the number, group 2
+    /// a trailing "." or "-". Text after it must start with a letter, a
+    /// digit or "(", so "57.5 - 66.5 GHz" is no clause number, and
+    /// neither is "2400 MHz" (it has no separator).
+    static let clauseNumber = compile(#"^(\d{1,3}(?:[.\-]\d{1,3})*)([.\-])?(?:\s+(?=[A-Za-z0-9(])|$)"#)
 
     /// A Roman-numeral section: "IV. Results".
     static let romanSection = compile(#"[IVX]{1,5}\.\s+(?=[A-Z])"#)
@@ -79,6 +97,24 @@ nonisolated enum OCRLayoutPatterns {
     /// Captions and notes look like short numbered headings ("Table 3
     /// Results") but aren't. Used with prefixMatch.
     static let caption = compile(#"(?i)(?:figure|fig\.|table|chart|exhibit|source|note)\b"#)
+
+    // MARK: Figures
+
+    /// A figure caption: "Figure 3:", "Figure 3.", "Fig. 3 -", "Figure
+    /// 2-1:", followed by its title or nothing. Not "Figure 4 shows" or
+    /// "Figure 4, which" (a sentence that starts with a reference to a
+    /// figure), nor "Figure 5 - the wind rose - shows" (a dash, then a
+    /// lowercase word: the sentence goes on). Used with prefixMatch.
+    static let figureCaption = compile(
+        #"(?:Figure|FIGURE|Fig\.|FIG\.)\s*\d{1,3}(?:[.\-]\d{1,3})?\s*(?:[:.](?:\s|$)|[\-–—](?:\s+(?![\s\p{Ll}])|$))"#)
+
+    /// A caption's label alone on a line: "Figure 1:", "Fig. 2.", "Fig. 3 -".
+    static let figureCaptionLabel = compile(#"^(?:Figure|FIGURE|Fig\.|FIG\.)\s*\d{1,3}(?:[.\-]\d{1,3})?\s*[:.\-–—]?$"#)
+
+    /// "... in 2 steps. Figure 2:": a caption label printed at the end of
+    /// the line above its title, after a finished sentence. Group 1 is
+    /// the sentence, group 2 the label.
+    static let trailingFigureCaptionLabel = compile(#"^(.*[.!?;])\s+((?:Figure|FIGURE|Fig\.|FIG\.)\s*\d{1,3}(?:[.\-]\d{1,3})?\s*:)$"#)
 
     // MARK: Rendering
 

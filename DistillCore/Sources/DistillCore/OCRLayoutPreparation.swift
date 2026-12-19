@@ -22,6 +22,8 @@ nonisolated enum OCRLayoutItem: Sendable {
     case line(OCRBox)
     /// A finished Markdown table from stage 2, emitted verbatim.
     case table(markdown: String, page: Int)
+    /// A figure's caption and the text read inside it (OCRFigureLayout).
+    case figure(OCRFigure)
 }
 
 /// A page after preparation.
@@ -55,6 +57,23 @@ nonisolated enum OCRLayoutPreparation {
     static let labelMaximumHeightRatio: CGFloat = 1.8
     static let labelMaximumGapInBodyLines: CGFloat = 3.0
     static let labelMaximumOverlapInBodyLines: CGFloat = 0.5
+
+    /// Split words. Vision sometimes reports one printed line as two
+    /// observations that meet in the middle of a word. Measured on the
+    /// 66-page consultation: one line came back as two halves that met
+    /// inside a word (as "... harb" and "our ..." would), 0.0 pt apart
+    /// on one row; the first half, with its clause number absorbed, then
+    /// passed for a numbered heading and cut the paragraph in two. Two
+    /// lines consecutive in Vision's order are rejoined, with no space,
+    /// when they share a row (as for labels),
+    /// are the same text size (within OCRLayout.largeTextHeightRatio),
+    /// stand at most 0.1 body-line heights apart (a word space is about
+    /// 0.25), and the letters either side of the cut make a word the
+    /// document uses elsewhere ("harbour"). Over the consultation, its
+    /// 22-page annex, three handwritten lecture documents and the harness
+    /// fixtures, one other pair passes the geometry: two handwritten
+    /// words written close together, which the word test keeps apart.
+    static let splitWordMaximumGapInBodyLines: CGFloat = 0.1
 
     /// Right margin: the 90th percentile of the right edges of lines with
     /// at least 25 characters (shorter lines mostly end early on
@@ -130,7 +149,7 @@ nonisolated enum OCRLayoutPreparation {
         let standalone = OCRDocumentContext.isolatedMarginLines(
             lines, tableLines: tableLines, pageHeight: page.size.height, bodyHeight: context.bodyHeight, chained: true)
         var furniture = lines.indices.map {
-            context.isFurniture(lines[$0], pageHeight: page.size.height, isIsolatedMarginLine: isolated.contains($0))
+            context.isFurniture(lines[$0], pageSize: page.size, isIsolatedMarginLine: isolated.contains($0))
         }
         // Safety net: furniture never empties a page. A page whose every
         // line looks like furniture keeps them all. In review, sideways
@@ -139,7 +158,14 @@ nonisolated enum OCRLayoutPreparation {
         // layout is, the page keeps its text. The cost: a scan holding
         // only furniture (a blank page with its page number) prints that
         // furniture, as 2.1.1 did.
-        if furniture.allSatisfy({ $0 }) { furniture = furniture.map { _ in false } }
+        //
+        // Except a watermark that other pages show at the same place
+        // (isWatermarkScrap): that is evidence from the whole document,
+        // not this page's layout misjudged. Measured on the 66-page
+        // document whose words are images: one blank page holds only its
+        // two-word diagonal watermark, which the net put back as two
+        // one-word paragraphs.
+        if furniture.allSatisfy({ $0 }) { furniture = lines.map { context.isWatermarkScrap($0, pageSize: page.size) } }
         for index in slots.indices {
             if furniture[index] {
                 slots[index] = nil
@@ -148,23 +174,46 @@ nonisolated enum OCRLayoutPreparation {
             }
         }
 
-        // 2. Lone labels join their text.
+        // 2. A word Vision cut in two is whole again.
+        rejoinSplitWords(&slots, context: context)
+
+        // 3. Figures leave the line stream, each with its caption, and
+        //    come back as one item after the text above them. Before
+        //    the labels below, so a figure's own numbers ("1200") never
+        //    merge into its other labels.
+        let (figures, captions) = OCRFigureLayout.extract(&slots, page: page, context: context)
+
+        // 4. Lone labels join their text.
         absorbLabels(&slots, bodyHeight: context.bodyHeight)
 
-        // 3. Column regions and their margins.
+        // 5. Column regions and their margins, from the lines left, labels
+        //    merged and figures out (a chart's short labels, or a "•" read
+        //    on its own, would make a column look like a table's), plus
+        //    the captions: a caption is evidence of the margin like any
+        //    long line (on a page with little text, the paragraphs left
+        //    once it goes may have too few long lines of their own, and
+        //    would lose their margin and get a line break per line).
         let kept = slots.indices.filter { slots[$0] != nil }
-        let keptLines = kept.map { slots[$0]! }
+        let keptLines = kept.map { slots[$0]! } + captions
         var regions: [OCRRegion] = []
         let columns = columnRegions(keptLines, bodyHeight: context.bodyHeight, pageHeight: page.size.height)
         for (regionIndex, members) in columns.enumerated() {
-            for member in members { slots[kept[member]]?.region = regionIndex }
+            for member in members where member < kept.count { slots[kept[member]]?.region = regionIndex }
             let memberLines = members.map { keptLines[$0] }
             regions.append(OCRRegion(left: memberLines.map(\.x0).min() ?? 0, rightMargin: rightMargin(memberLines)))
         }
 
+        // 6. Handwritten pages: bullets drawn by hand and read as letters
+        //    ("D Seed trays") become "•" items when the page's geometry
+        //    vouches for them. After the labels, so a look-alike Vision
+        //    reported as its own line ("1") has joined its text.
+        if page.isHandwritten {
+            OCRHandDrawnBullets.recover(&slots, bodyHeight: context.bodyHeight)
+        }
+
         // Back into the stream: surviving lines in their slots, tables
-        // where they were.
-        var prepared: [OCRLayoutItem] = []
+        // where they were, each figure after the line it follows.
+        var prepared: [OCRLayoutItem] = figures.filter { $0.insertAfter == nil }.map { .figure($0.figure) }
         var lineIndex = 0
         for item in items {
             guard case .line = item else {
@@ -172,9 +221,67 @@ nonisolated enum OCRLayoutPreparation {
                 continue
             }
             if let box = slots[lineIndex] { prepared.append(.line(box)) }
+            prepared += figures.filter { $0.insertAfter == lineIndex }.map { .figure($0.figure) }
             lineIndex += 1
         }
-        return OCRPreparedPage(items: prepared, regions: regions)
+
+        // 7. Labels Vision read ahead of the page's text go back to their
+        //    rows.
+        return OCRPreparedPage(items: placingLabelsReadAhead(prepared), regions: regions)
+    }
+
+    // MARK: - Labels read ahead
+
+    /// The page's stream with the labels Vision read ahead put back where
+    /// they sit: each before the first later line on or below its row
+    /// (whose centre is not above the label's top), or last.
+    ///
+    /// Vision sometimes reads a column of margin labels ("Figure 3:", a
+    /// clause number it didn't merge) before the page's text, then jumps
+    /// back up to the top. Those labels are the page's first lines in
+    /// Vision's order, all short (under
+    /// OCRDocumentContext.minimumBodyLineLength characters), and the line
+    /// after them lies wholly above every one of them. Nothing else
+    /// moves, and only at the start of a page, so Vision's reading order
+    /// stays as it is everywhere else (see the file header).
+    ///
+    /// Measured on the 66-page document whose words are images, before
+    /// OCRLineEnds and OCRFigureLayout: on 8 pages; on 3 of them (two
+    /// "Figure N:" labels and a clause number with a "/" Vision added
+    /// after it) the label went into the
+    /// middle of a sentence carried over from the page before, whose
+    /// continuation, read after it, then started a paragraph of its own.
+    ///
+    /// Each kind of label has one owner, and this step comes last: a
+    /// caption's "Figure N:" goes with its title (OCRFigureLayout), a
+    /// clause number on its text's row joins it (absorbLabels, once
+    /// OCRLineEnds has taken off a stroke Vision added, as in
+    /// "4-2-7-1/"). This step moves only the short lines both leave at
+    /// the top of the page. With both in place it moved nothing on that
+    /// document in the run measured; it stays for the labels they can't
+    /// place, such as a clause number whose end the ink check left as
+    /// Vision read it.
+    static func placingLabelsReadAhead(_ items: [OCRLayoutItem]) -> [OCRLayoutItem] {
+        var labelCount = 0
+        var highestTop = CGFloat.infinity             // the highest top among the labels
+        for item in items {
+            guard case .line(let line) = item else { return items }     // a table first: leave the page
+            if labelCount > 0 && line.bottom <= highestTop { break }    // Vision jumped back above them
+            guard line.text.count < OCRDocumentContext.minimumBodyLineLength else { return items }
+            labelCount += 1
+            highestTop = min(highestTop, line.top)
+        }
+        guard labelCount > 0, labelCount < items.count else { return items }
+
+        var placed = Array(items.dropFirst(labelCount))
+        for case .line(let label) in items.prefix(labelCount) {
+            let row = placed.firstIndex { item in
+                if case .line(let line) = item { return line.midY >= label.top }
+                return false
+            }
+            placed.insert(.line(label), at: row ?? placed.endIndex)
+        }
+        return placed
     }
 
     // MARK: - Labels
@@ -188,11 +295,14 @@ nonisolated enum OCRLayoutPreparation {
     /// TEXT line's slot in Vision's order and the label's slot empties.
     /// Each text line takes at most one label; nothing but labels is ever
     /// merged, so table cells and the other column of a page stay apart.
-    static func absorbLabels(_ slots: inout [OCRBox?], bodyHeight: CGFloat) {
+    /// `labels` picks the lines that count as labels (OCRFigureLayout
+    /// passes its caption labels, "Figure 1:").
+    static func absorbLabels(_ slots: inout [OCRBox?], bodyHeight: CGFloat,
+                             labels: (String) -> Bool = isLabel) {
         let original = slots          // judge every pair on the unmerged lines
         var used = Set<Int>()
         for (labelIndex, label) in original.enumerated() {
-            guard let label, isLabel(label.text) else { continue }
+            guard let label, labels(label.text) else { continue }
 
             var best: Int?
             for (index, candidate) in original.enumerated() {
@@ -232,6 +342,39 @@ nonisolated enum OCRLayoutPreparation {
         guard label.first?.isNumber == true, text.first == "•" else { return text }
         let rest = text.dropFirst().drop(while: \.isWhitespace)
         return rest.isEmpty ? text : String(rest)
+    }
+
+    // MARK: - Split words
+
+    /// Rejoins a line with the next one in Vision's order when the two
+    /// are halves of a word cut across one printed line (see the
+    /// split-word threshold). The rejoined line keeps the first half's
+    /// slot. Labels are left to absorbLabels.
+    static func rejoinSplitWords(_ slots: inout [OCRBox?], context: OCRDocumentContext) {
+        var previous: Int?                 // the slot of the last line kept
+        for index in slots.indices {
+            guard let b = slots[index] else { continue }
+            defer { if slots[index] != nil { previous = index } }
+            guard let aIndex = previous, let a = slots[aIndex], !isLabel(a.text), !isLabel(b.text),
+                  a.text.last?.isLetter == true, b.text.first?.isLowercase == true else { continue }
+            let overlap = min(a.bottom, b.bottom) - max(a.top, b.top)
+            guard overlap >= labelMinimumOverlapFraction * min(a.height, b.height),
+                  max(a.height, b.height) <= OCRLayout.largeTextHeightRatio * min(a.height, b.height),
+                  abs(b.x0 - a.x1) <= splitWordMaximumGapInBodyLines * context.bodyHeight else { continue }
+            // The cut word: the letters a ends with and b starts with.
+            let tail = String(a.text.reversed().prefix(while: \.isLetter).reversed())
+            let head = String(b.text.prefix(while: \.isLetter))
+            guard context.vocabulary[(tail + head).lowercased()] != nil else { continue }
+
+            var merged = a
+            merged.text = a.text + b.text
+            merged.x1 = max(a.x1, b.x1)
+            merged.top = min(a.top, b.top)
+            merged.bottom = max(a.bottom, b.bottom)
+            merged.height = max(a.height, b.height)
+            slots[aIndex] = merged
+            slots[index] = nil
+        }
     }
 
     // MARK: - Columns and margins

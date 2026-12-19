@@ -54,6 +54,8 @@ nonisolated struct OCRLayoutBlock: Sendable {
     var listLevel: Int?
     /// A finished Markdown table from stage 2 (then `lines` is empty).
     var table: String?
+    /// A figure (then `lines` is empty).
+    var figure: OCRFigure?
 }
 
 nonisolated enum OCRLayout {
@@ -128,23 +130,43 @@ nonisolated enum OCRLayout {
                                     context: OCRDocumentContext) -> [OCRLayoutBlock] {
         var blocks: [OCRLayoutBlock] = []
         var previousLine: OCRBox?          // nil at the start and right after a table
+        // Figures wait here until the block being built ends, so one
+        // that sits where a paragraph runs on (a figure at the top of the
+        // next page) comes after the paragraph instead of inside it. The
+        // line before the figure stays previousLine for the same reason.
+        // Not a caption with no figure on its page: it stands where
+        // Vision read it, as in 2.2.0 (OCRFigure.standsWhereRead).
+        var heldFigures: [OCRLayoutBlock] = []
         for item in stream {
             switch item {
+            case .figure(let figure) where figure.standsWhereRead:
+                blocks += heldFigures
+                heldFigures = []
+                blocks.append(OCRLayoutBlock(page: figure.page, figure: figure))
+                previousLine = nil
+
+            case .figure(let figure):
+                heldFigures.append(OCRLayoutBlock(page: figure.page, figure: figure))
+
             case .table(let markdown, let page):
+                blocks += heldFigures
+                heldFigures = []
                 blocks.append(OCRLayoutBlock(page: page, table: markdown))
                 previousLine = nil
 
             case .line(let line):
                 let region = regions[line.page].flatMap { $0.indices.contains(line.region) ? $0[line.region] : nil }
                 let marker = OCRBlockClassifier.marker(line.text)
-                let headingLevel = OCRBlockClassifier.numberedHeadingLevel(line.text, box: line, region: region,
-                                                                            context: context)
+                let headingLevel = OCRBlockClassifier.numberedHeadingLevel(line.text, page: line.page, box: line,
+                                                                            region: region, context: context)
                 var join = OCRLineJoin.paragraphBreak
                 if let previousLine, let current = blocks.last {
                     join = OCRJoinLadder.join(previousLine, line, block: current, bMarker: marker,
                                               bHeadingLevel: headingLevel, regions: regions, context: context)
                 }
                 if join == .paragraphBreak {
+                    blocks += heldFigures
+                    heldFigures = []
                     blocks.append(OCRLayoutBlock(page: line.page, lines: [line],
                                                  headingLevel: headingLevel, marker: marker))
                 } else {
@@ -154,7 +176,7 @@ nonisolated enum OCRLayout {
                 previousLine = line
             }
         }
-        return blocks
+        return blocks + heldFigures
     }
 
     // MARK: - Step 3: lists and kinds

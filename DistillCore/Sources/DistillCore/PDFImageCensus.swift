@@ -84,6 +84,16 @@ nonisolated struct PDFImageCensus {
     /// Number of stencil-like images painted at text-line size.
     private(set) var glyphRunCount = 0
 
+    /// How many of those are line-shaped: at least
+    /// `minLineShapedAspectRatio` times as long as they are tall, the
+    /// shape of a run of words. Icons and checkboxes are about square.
+    private(set) var lineShapedGlyphRunCount = 0
+
+    /// See lineShapedGlyphRunCount. Measured on the two words-as-images
+    /// documents (6,355 runs): 38-43% of runs are at least 4x as long as
+    /// tall, from single long words to whole lines; a square icon is 1x.
+    static let minLineShapedAspectRatio: CGFloat = 4
+
     /// False when the scan stopped at a cap (maxOperatorsPerPage, or the
     /// form depth or expansion cap): the counts then cover only part of
     /// the page, so callers must not act on them.
@@ -223,8 +233,12 @@ nonisolated struct PDFImageCensus {
         /// smaller painted side approximates the height of a text line.
         func notePaintedStencil() {
             let painted = CGRect(x: 0, y: 0, width: 1, height: 1).applying(ctm)
-            if min(painted.width, painted.height) <= pageHeight * PDFImageCensus.maxGlyphRunHeightFraction {
+            let shorter = min(painted.width, painted.height), longer = max(painted.width, painted.height)
+            if shorter <= pageHeight * PDFImageCensus.maxGlyphRunHeightFraction {
                 census.glyphRunCount += 1
+                if longer >= PDFImageCensus.minLineShapedAspectRatio * shorter {
+                    census.lineShapedGlyphRunCount += 1
+                }
             }
         }
 

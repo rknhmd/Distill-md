@@ -17,17 +17,23 @@
 //  Why not take the lines from RecognizeDocumentsRequest as well? It
 //  reads the same words (measured: word Dice 0.999 on a 22-page
 //  document), but it can get into a state in which its text lines omit
-//  every line it grouped into a list or a table. Seen twice in testing,
-//  both times in a freshly built binary on a busy Mac; the state then
-//  held for that binary on every run (3 of 3, also under another file
-//  name): the regression harness lost textasimage.pdf's bullet items and
-//  numbered questions and read ocrtables.pdf's cells wrong, while other
-//  builds of the same source read every line. RecognizeTextRequest has
-//  never shown it. Reading the lines separately also gives the
-//  lost-text guard (OCRTableGuards) an independent reading to check
-//  Vision's cells against: a table missing more than 15% of the words
-//  that reading finds inside it is rejected, and its lines stay as plain
-//  text. (A smaller loss, one truncated cell, still gets through.)
+//  every line it grouped into a list or a table. Seen in testing in
+//  freshly built binaries on a busy Mac: the regression harness lost
+//  textasimage.pdf's bullet items and numbered questions and read
+//  ocrtables.pdf's cells wrong, while other builds of the same source
+//  read every line. Reading the lines from RecognizeTextRequest doesn't
+//  keep a build clear of it: a later fresh build, reading them there,
+//  lost the same lines (and whole lines of ocrlineends.pdf). The state
+//  can hold for a binary on every run (3 of 3, also under another file
+//  name), or pass: one binary that failed while another job was using
+//  Vision read every line 3 hours later. So when the harness loses
+//  these lines, run it again on a quiet Mac, then on a fresh build,
+//  before taking the loss for a regression. Reading the lines
+//  separately also gives the lost-text guard (OCRTableGuards) an
+//  independent reading to check Vision's cells against: a table missing
+//  more than 15% of the words that reading finds inside it is rejected,
+//  and its lines stay as plain text. (A smaller loss, one truncated
+//  cell, still gets through.)
 //
 //  The two requests run concurrently. Measured on the 22-page document,
 //  3 interleaved runs each: the document request alone (lines and
@@ -115,33 +121,59 @@ nonisolated enum PDFOCR {
             return OCRPage(lines: [], blocks: [])
         }
 
-        return try await recognizeLinesAndTables(in: image)
+        // A light-on-dark page is read a second time in negative (see
+        // OCRDarkPage). Only for the grey render: other tones are
+        // experiments, and their pixels mean something else.
+        var negative: CGImage?
+        if settings.tone == .colourAwareGray, OCRDarkPage.isDark(image) {
+            negative = autoreleasepool {
+                PDFPageRenderer.render(page, settings: PDFRenderSettings(
+                    scale: settings.scale, maxDimension: settings.maxDimension, tone: .invertedLuma))
+            }
+        }
+        return try await recognizeLinesAndTables(in: image, negative: negative)
     }
 
     // MARK: - Text
 
-    /// The page's lines, in reading order. The same request and settings
-    /// as 2.1.1.
-    private static func recognizeLines(in image: CGImage) async throws -> [OCRLine] {
+    /// The page's lines, in reading order, with Vision's confidence in
+    /// each. The same request and settings as 2.1.1.
+    private static func recognizeLines(in image: CGImage) async throws -> [OCRDarkPage.ScoredLine] {
         var request = RecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.automaticallyDetectsLanguage = true
         request.usesLanguageCorrection = true
 
         // Vision runs on-device; observations arrive in reading order.
-        return try await request.perform(on: image).compactMap(OCRLine.init)
+        let scored: [OCRDarkPage.ScoredLine] = try await request.perform(on: image).compactMap { observation in
+            guard let line = OCRLine(observation), let best = observation.topCandidates(1).first else { return nil }
+            return OCRDarkPage.ScoredLine(line: line, confidence: best.confidence)
+        }
+
+        // Vision's language model turns line-final commas into periods
+        // and adds strokes that aren't there; the ink of this render
+        // decides. Only the text changes, so each line keeps its score.
+        let corrected = OCRLineEnds.corrected(scored.map(\.line), in: image)
+        return zip(scored, corrected).map { OCRDarkPage.ScoredLine(line: $1, confidence: $0.confidence) }
     }
 
     // MARK: - Tables
 
-    private static func recognizeLinesAndTables(in image: CGImage) async throws -> OCRPage {
+    /// `negative`, when given, is the same page in negative: its lines
+    /// are merged into the page's (OCRDarkPage.merged) before the tables
+    /// are judged, so the lost-text guard sees them too.
+    private static func recognizeLinesAndTables(in image: CGImage, negative: CGImage? = nil) async throws -> OCRPage {
         // The two requests don't depend on each other, so they run at the
         // same time (see the header for the timing): `async let` starts
         // the table request in a child task while this task reads the
         // lines, and `try await` collects its result. If reading the
         // lines throws, Swift cancels the child task before returning.
         async let pendingCandidates = tableCandidates(in: image)
-        var lines = try await recognizeLines(in: image)
+        var scored = try await recognizeLines(in: image)
+        if let negative {
+            scored = OCRDarkPage.merged(scored, with: try await recognizeLines(in: negative))
+        }
+        var lines = scored.map(\.line)
         let candidates = try await pendingCandidates
 
         // Vision's tables are only candidates: a guard vetoes anything

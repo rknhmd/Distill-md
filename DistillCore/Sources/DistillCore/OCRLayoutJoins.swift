@@ -69,6 +69,24 @@ nonisolated enum OCRJoinLadder {
     static let fullLineExtraCharacters: CGFloat = 2
     static let fullLineSlackInBodyLines: CGFloat = 0.3
 
+    /// Rule 4: a line ending in one of these ends its item, even when it
+    /// runs to the margin. Not ":": what a colon introduces may read like
+    /// an item. Measured on a handwritten lecture page: a bullet ending
+    /// in " :" over a formula Vision read as "(2) = ..." lost the formula
+    /// from its bullet with ":" in the set. Not ".": prose that fills its
+    /// line may end in an abbreviation ("... chaired by Dr." / "J. Smith,
+    /// who ...") or a sentence, and go on with a line that opens with an
+    /// initial or a range ("E. coli", "3-5 km"); with the period in the
+    /// set, those paragraphs were cut in two. On the 66-page document
+    /// whose words are images, its 22-page annex and three handwritten
+    /// lecture documents, ". ! ? ;" and "! ? ;" gave the same output; the
+    /// semicolon stays for "(a) ...;" / "(b) ..." clauses.
+    static let itemEndMarks: Set<Character> = ["!", "?", ";"]
+
+    /// Rule 0 reads a line's first and last characters past these.
+    static let openingMarks: Set<Character> = ["(", "[", "\"", "'", "“", "‘"]
+    static let closingMarks: Set<Character> = [")", "]", "\"", "'", "”", "’"]
+
     // MARK: - The ladder
 
     /// How `b` attaches to `a`, the last line of `block`. `bMarker` and
@@ -88,12 +106,51 @@ nonisolated enum OCRJoinLadder {
         // never into or out of a lone header or footer line (on a
         // document too short for running-header removal, page 2's
         // header would otherwise end page 1's last paragraph).
+        //
+        // Measured on the 66-page document whose words are images, whose
+        // paragraphs were split at page breaks:
+        //   • A b that starts with a plain lowercase word goes on with a's
+        //     sentence, so a's final period doesn't stop it (Vision's
+        //     period after a page's last word, or "e.g."). Not a word with
+        //     a capital in it: a paragraph may open with a name ("macOS",
+        //     "iPad").
+        //   • b may stand alone at the top of the next page when it starts
+        //     in lowercase and ends a sentence: a paragraph's last line. A
+        //     running header rarely starts in lowercase, and one that does
+        //     ("www.example.org", "draft for comment") ends without a
+        //     period. Not a first line set a little apart from the next
+        //     that runs to the margin (one such paragraph stayed split on
+        //     that document): a lowercase running header set across the
+        //     text's full width looks the same, and joining it would put it
+        //     inside page 1's sentence.
+        //   • A short b (under minimumBodyLineLength characters) that
+        //     starts with a capital (not a digit, a quote or a bracket) and
+        //     doesn't end a sentence is a label or a heading, not the last
+        //     words of a's paragraph: on the same document, a figure's
+        //     four-letter label at the top of the page after a figure
+        //     caption; in handwritten lecture notes, one- to four-word
+        //     headings at the top of the next page.
+        // Otherwise quotes and brackets don't count as b's first or last
+        // character ("(see Annex B)", "the “Blue Line.”"). They do count
+        // as a's last, as in 2.2.0: a full line ending ".”" or ".)" goes
+        // on onto the next page (in mid-paragraph, the commoner case,
+        // that is right; after a paragraph's last line, it joins the
+        // next paragraph, as 2.2.0 did).
         guard a.page == b.page, a.region == b.region else {
             let nextPage = b.page == a.page || b.page == a.page + 1
-            let continues = nextPage && !aEndsSentence
+            let bFirstWord = b.text.drop { Self.openingMarks.contains($0) }.prefix { !$0.isWhitespace }
+            let bStartsLowercase = bFirstWord.first?.isLowercase ?? false
+            let bStartsPlainWord = bStartsLowercase && !bFirstWord.contains { $0.isUppercase }
+            let bEndsSentence = b.text.reversed().drop { Self.closingMarks.contains($0) }.first
+                .map { ".!?".contains($0) } ?? false
+            let bIsLabel = b.text.count < OCRDocumentContext.minimumBodyLineLength
+                && (b.text.first?.isUppercase ?? false) && !bEndsSentence
+            let bMayStandAlone = !b.isIsolatedMarginLine
+                || (bStartsLowercase && b.page == a.page + 1 && bEndsSentence)
+            let continues = nextPage && (!aEndsSentence || bStartsPlainWord) && !bIsLabel
                 && isFull(a, before: b, margin: regionA.rightMargin, context: context)
                 && bMarker == nil && bHeadingLevel == nil && block.headingLevel == nil
-                && !a.isIsolatedMarginLine && !b.isIsolatedMarginLine
+                && !a.isIsolatedMarginLine && bMayStandAlone
             return continues ? .space : .paragraphBreak
         }
 
@@ -130,10 +187,31 @@ nonisolated enum OCRJoinLadder {
         // Rule 3, strong bullet ("•"): always a new item.
         if case .bullet(strong: true, _) = bMarker { return .paragraphBreak }
 
-        // Rule 4, weak bullet ("-", "o") or numbered item ("1-"): a new
-        // item unless a ran to the margin and b isn't outdented (then the
-        // "marker" is a hyphen or number that wrapped to the line start).
-        if bMarker != nil && (!aIsFull || bIsOutdented) { return .paragraphBreak }
+        // Rule 4, weak bullet ("-", "o"), numbered item ("1-"), clause
+        // number ("4-12 Term: ...") or capital-letter item ("C. ..."): a
+        // new item unless a ran to the margin and b isn't outdented (then
+        // the "marker" is a hyphen or number that wrapped to the line
+        // start). A line that ends a sentence or a clause (itemEndMarks)
+        // doesn't wrap that way: after it, b starts an item even when a
+        // filled its line. Measured on the 66-page document whose words
+        // are images: a question's part "(c) ...?" ran to the margin and
+        // its "(d)" joined it; a "C. ..." item went on from "B. ...; and"
+        // with a soft break; and one numbered definition went on from the
+        // one before it (which ends without a period) with a soft break,
+        // so Rule 9 then cut it from its own second line.
+        // Clause numbers and capital letters count here only, not as
+        // markers (OCRBlockClassifier.marker): across a page break, Rule 0
+        // can't tell a new clause from a range ("5-10 MHz") that wrapped.
+        // And only after a block that is itself an item or a clause: an
+        // initial after a closing line ("Yours sincerely," / "J. Smith")
+        // or a range in an address block isn't a new item.
+        let aEndsItem = a.text.last.map { Self.itemEndMarks.contains($0) } ?? false
+        let blockIsItem = block.marker != nil
+            || block.lines.first.map { OCRLayoutPatterns.clauseStart.prefixMatch(in: $0.text) != nil } ?? false
+        let bStartsClause = blockIsItem && OCRLayoutPatterns.clauseStart.prefixMatch(in: b.text) != nil
+        if (bMarker != nil || bStartsClause) && (!aIsFull || aEndsItem || bIsOutdented) {
+            return .paragraphBreak
+        }
 
         // Rule 5, b is a numbered heading: it starts its own block.
         if bHeadingLevel != nil { return .paragraphBreak }

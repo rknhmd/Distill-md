@@ -97,9 +97,15 @@ raw_pdf_generator() {
 # guards, tables on OCR'd pages, paragraph layout on OCR'd pages,
 # sideways scans, and hostile objects on a text page
 raw_pdf_generator gen-pdf-image-fixtures
-# end to end: a whole document whose words are pictures, and text-layer
-# pages that must never be OCR'd
+# end to end: a whole document whose words are pictures, text-layer
+# pages that must never be OCR'd, a white-on-navy cover with a
+# 4-picture title, line-final punctuation, paragraphs that run on
+# across page breaks, and repairs to the layout pass (line-final Roman
+# numerals, a watermark, figure prose and captions)
 raw_pdf_generator gen-textasimage
+# handwriting drawn as vector ink (PDFInkCensus, OCRHandDrawnBullets),
+# with two printed control pages
+raw_pdf_generator gen-handwriting
 
 # ---------- textutil-generated office files ----------
 cat > "$BUILD/office-src.html" <<'EOF'

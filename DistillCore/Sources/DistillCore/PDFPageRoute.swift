@@ -48,6 +48,19 @@ nonisolated enum PDFPageRoute: Equatable {
     /// or checkboxes on the text layer.
     static let minimumGlyphRunImages = 5
 
+    /// ...or at least this many line-shaped ones (see
+    /// PDFImageCensus.lineShapedGlyphRunCount), however few stencils
+    /// the page paints in all: two runs of words are text, not a handful
+    /// of icons. Measured: a words-as-images cover paints its title as
+    /// just 4 stencils (two whole lines, then a month and a year) over a
+    /// background picture, and its text layer holds only a web address,
+    /// so with the plain minimum the title was lost. Square icons are
+    /// never line-shaped, so the icon pages above still keep their layer.
+    /// On 216 pages (both words-as-images documents, three handwritten
+    /// lecture PDFs, a text PDF, the harness fixtures) this changed the
+    /// route of that cover only.
+    static let minimumLineShapedGlyphRuns = 2
+
     // MARK: - Decision
 
     /// `layerText` must already be cleaned by PDFConverter.cleanPageText
@@ -63,7 +76,8 @@ nonisolated enum PDFPageRoute: Equatable {
         let census = PDFImageCensus.scan(cgPage)
         guard census.isComplete else { return .textLayer }
         let glyphRuns = census.glyphRunCount
-        guard glyphRuns >= minimumGlyphRunImages else { return .textLayer }
+        guard glyphRuns >= minimumGlyphRunImages
+                || census.lineShapedGlyphRunCount >= minimumLineShapedGlyphRuns else { return .textLayer }
 
         // At least as many painted word runs as real words: the words
         // are images.

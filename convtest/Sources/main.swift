@@ -250,6 +250,11 @@ do {
     if md.components(separatedBy: "\n").contains(where: { $0.trimmingCharacters(in: .whitespaces) == "•" }) {
         failures.append("wordimages: bullet-only line (text layer kept instead of OCR)")
     }
+    // Page 4's /Figure picture has no caption and no text in it: it must
+    // leave no block behind, which would split the list around it.
+    if matches(md, "(?m)^ *- .*\\n\\n *- ") {
+        failures.append("wordimages: a blank line splits a list (an empty figure block?)")
+    }
 } catch {
     failures.append("wordimages: \(error.localizedDescription)")
 }
@@ -429,6 +434,33 @@ do {
 } catch {
     failures.append("ocrlayout-double: \(error.localizedDescription)")
 }
+// ocroutline.pdf: numbered sections only the clause outline confirms
+// (OCRDocumentOutline), and a question part after a "?" line
+// (tools/gen-pdf-image-fixtures.swift). 2.2.0 passed 1 of these 6 checks.
+do {
+    let md = try await ConversionEngine.convert(
+        fileAt: samplesDir.appendingPathComponent("ocroutline.pdf"), type: .pdf
+    ).markdown
+    let lines = md.components(separatedBy: "\n")
+    let checks: [(String, Bool)] = [
+        ("'1-' section as the sibling of a confirmed one", lines.contains("## 1- Overview")),
+        ("'2-' section confirmed by its '2-1'", lines.contains("## 2- Borrowing Rules")),
+        ("13-word section title confirmed by its '2-2-1'", lines.contains { $0.hasPrefix("### 2-2 Opening Hours") }),
+        ("title starting with a digit confirmed by its '3-1'", lines.contains { $0.hasPrefix("## 3- 24 Hour") }),
+        ("clause '2-1' stays a paragraph", lines.contains { $0.hasPrefix("2-1 Each member") }),
+        ("part (b) not joined onto part (a)'s '?' line",
+         lines.contains { $0.hasPrefix("(a) Should the") && !$0.contains("(b)") }
+            && lines.contains { $0.hasPrefix("(b) Would you") }),
+    ]
+    let failed = checks.filter { !$0.1 }.map(\.0)
+    print("ocroutline: \(checks.count - failed.count)/\(checks.count) outline checks")
+    if !failed.isEmpty {
+        print(md, terminator: "")
+        failures.append("ocroutline: \(failed.joined(separator: "; "))")
+    }
+} catch {
+    failures.append("ocroutline: \(error.localizedDescription)")
+}
 do {
     // ocrtables.pdf's form page: Vision reads each label and its value
     // as two lines on one row. The pair must stay together (label line,
@@ -529,7 +561,10 @@ do {
 await runImageCheck("pdfhostile.pdf", expectAssets: 0, expectLinks: 0)
 
 // ===== v2.2 end to end: a document whose words are all pictures =====
-// textasimage.pdf and textlayer-edge.pdf, from tools/gen-textasimage.swift.
+// textasimage.pdf and textlayer-edge.pdf, from tools/gen-textasimage.swift,
+// with darkcover.pdf (a dark cover), ocrlineends.pdf (line-final
+// punctuation), ocrpagebreak.pdf (paragraphs across page breaks) and
+// ocrrepairs.pdf (cases the layout pass once got wrong).
 print("\n===== words drawn as images, end to end =====")
 
 /// Phrases from each page of textasimage.pdf, lowercased. A page counts
@@ -542,6 +577,13 @@ let textAsImagePhrases = [
     ["eight and sixteen", "payment terminal", "step-free access", "scheme app", "typical docking station"],
     ["four classes", "second year", "after the review", "market square", "seafront promenade"],
 ]
+/// A line that is only part of the diagonal "SPECIMEN" watermark
+/// (Vision often reads a fragment: "SPEC", "SP"). textasimage.pdf and
+/// ocrrepairs.pdf both carry it.
+let isWatermarkPiece = { (line: String) in
+    let text = line.trimmingCharacters(in: .whitespaces)
+    return text.count >= 2 && "SPECIMEN".contains(text)
+}
 /// Page 5's table (the generator's stationClassRows), header first.
 let stationClassTable = [
     ["Station class", "Docks", "Typical location"],
@@ -591,12 +633,6 @@ do {
         let text = line.trimmingCharacters(in: .whitespaces)
         return matches(text, "^Page \\d+ of \\d+$") || (Int(text).map { (1...5).contains($0) } ?? false)
     }
-    /// A line that is only part of the diagonal "SPECIMEN" watermark
-    /// (Vision often reads a fragment: "SPEC", "SP").
-    let isWatermarkPiece = { (line: String) in
-        let text = line.trimmingCharacters(in: .whitespaces)
-        return text.count >= 2 && "SPECIMEN".contains(text)
-    }
     checks += [
         ("a numbered heading ('## ' or '### ')", lines.contains { $0.hasPrefix("## ") || $0.hasPrefix("### ") }),
         ("a '- ' list with a nested item", lines.contains { $0.hasPrefix("- ") } && lines.contains { matches($0, "^ {2,}- ") }),
@@ -605,6 +641,9 @@ do {
         ("no page-number line", !lines.contains(where: isPageNumber)),
         ("running footer dropped", !lower.contains("consultation draft")),
         ("diagonal watermark dropped", !md.contains("SPECIMEN") && !lines.contains(where: isWatermarkPiece)),
+        // Page 4: the /Figure picture's caption is a paragraph of its own
+        // (OCRFigureLayout), never joined to the text around it.
+        ("figure caption on a line of its own", lines.contains { matches($0, "^Figure 1: .*docking station$") }),
     ]
 
     // The table: exactly one, 3 columns, and at least 80% of its 15
@@ -682,6 +721,176 @@ do {
 } catch {
     failures.append("textlayer-edge: \(error.localizedDescription)")
 }
+
+do {
+    // A white-on-navy cover whose title is only 4 word pictures (2 of
+    // them line-long) over a real-text web address: the page must be
+    // OCR'd although it paints fewer than 5 pictures (2.2.0 printed only
+    // the address), and, being dark, it is read twice (OCRDarkPage), so
+    // each title line must come out exactly once, not doubled.
+    let url = samplesDir.appendingPathComponent("darkcover.pdf")
+    let layer = PDFDocument(url: url)?.page(at: 0)?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if layer != "www.example.org" {
+        failures.append("darkcover: the text layer no longer mimics the bug (\(layer ?? "nil"))")
+    }
+    let md = try await ConversionEngine.convert(fileAt: url, type: .pdf).markdown
+    print(md, terminator: "")
+    let lower = md.lowercased()
+    let counts = ["harbour district", "consultation paper", "www.example.org"].map { phrase in
+        (phrase, lower.components(separatedBy: phrase).count - 1)
+    }
+    print("darkcover: " + counts.map { "'\($0.0)' x\($0.1)" }.joined(separator: ", "))
+    let wrong = counts.filter { $0.1 != 1 }
+    if !wrong.isEmpty {
+        failures.append("darkcover: " + wrong.map { "'\($0.0)' appears \($0.1)x, expected once" }.joined(separator: "; "))
+    }
+} catch {
+    failures.append("darkcover: \(error.localizedDescription)")
+}
+
+do {
+    // ocrlineends.pdf: every line of a words-as-images paragraph ends in
+    // the punctuation the page prints (, ; : . each before a lowercase
+    // and before a capital line). OCRLineEnds re-reads line ends from the
+    // ink; a right mark must survive it. 2.2.0 already read all 8 right,
+    // so this guards against the correction, not for it. One miss is
+    // tolerated (a Vision misread elsewhere on the line).
+    let md = try await ConversionEngine.convert(
+        fileAt: samplesDir.appendingPathComponent("ocrlineends.pdf"), type: .pdf
+    ).markdown
+    print(md, terminator: "")
+    // The last word of each line with its mark, and the first word of
+    // the next line: joined into one paragraph, they read "mark, space".
+    let ends = ["morning, and", "Lane, Castle", "night; on", "Point; Sunday",
+                "kinds: Single", "too. Two", "season: bicycles", "e.g. a pram"]
+    let lost = ends.filter { !md.contains($0) }
+    print("ocrlineends: \(ends.count - lost.count)/\(ends.count) line-final marks kept" + (lost.isEmpty ? "" : ", lost: \(lost)"))
+    if lost.count > 1 { failures.append("ocrlineends: line-final marks changed or lost: \(lost)") }
+} catch {
+    failures.append("ocrlineends: \(error.localizedDescription)")
+}
+
+do {
+    // ocrpagebreak.pdf: paragraphs that run on across page breaks (Rule 0
+    // of the join ladder). p1 ends in "e.g." and p2 goes on in lowercase;
+    // p2 ends mid-sentence and p3 finishes it in one line that stands
+    // clear of the paragraph below, in the header band. 2.2.0 split both.
+    // The "Note:" in p2's margin must stay out of the sentences.
+    let md = try await ConversionEngine.convert(
+        fileAt: samplesDir.appendingPathComponent("ocrpagebreak.pdf"), type: .pdf
+    ).markdown
+    print(md, terminator: "")
+    let lines = md.components(separatedBy: "\n")
+    let joins = [("home address, e.g.", "a utility bill or a reader card"),
+                 ("next reader in the queue after", "fifteen minutes, and the change")]
+    for (end, start) in joins where !lines.contains(where: { $0.contains(end) && $0.contains(start) }) {
+        failures.append("ocrpagebreak: '\(end)' and '\(start)' are not one paragraph across the page break")
+    }
+    let notes = lines.filter { $0.contains("Note:") }
+    if notes.count != 1 || notes.contains(where: { $0.contains("utility bill") || $0.contains("fifteen minutes") }) {
+        failures.append("ocrpagebreak: the margin label 'Note:' is lost, doubled or inside a carried-over sentence")
+    }
+    print("ocrpagebreak: page-break joins checked; 'Note:' on \(notes.count) line(s)")
+} catch {
+    failures.append("ocrpagebreak: \(error.localizedDescription)")
+}
+
+do {
+    // ocrrepairs.pdf: cases an earlier build of the layout pass got
+    // wrong (see makeRepairsPDF in tools/gen-textasimage.swift).
+    let md = try await ConversionEngine.convert(
+        fileAt: samplesDir.appendingPathComponent("ocrrepairs.pdf"), type: .pdf
+    ).markdown
+    print(md, terminator: "")
+    let lines = md.components(separatedBy: "\n")
+
+    // p1: seven lines end in a Roman numeral, which the line-end check
+    // must leave alone (12 pt, so it reads their ink). Each line read
+    // must still have the numeral after the word before it, as long as
+    // printed: Vision may read an "I" as "l", "1" or "|" (and a last one
+    // as "T"), so a numeral is any of those characters, and a cut one is
+    // shorter than printed or gone. Lines not read don't count, and one
+    // numeral may be misread. Some builds' Vision drops lines (see the
+    // note on Vision's state in PDFOCR.swift): three read is the floor,
+    // reported apart from cut numerals.
+    let numeralPage = md.range(of: "Harbour works").flatMap { start in
+        md.range(of: "Tides", range: start.upperBound..<md.endIndex).map { String(md[start.upperBound..<$0.lowerBound]) }
+    } ?? ""
+    let numeralWords = numeralPage.split(whereSeparator: \.isWhitespace).map(String.init)
+    let numeralLengths = ["phase": 2, "part": 3, "annex": 3, "henry": 4, "grade": 2, "class": 2, "book": 2]
+    var headsRead = 0, numeralsCut: [String] = []
+    for (index, word) in numeralWords.enumerated() {
+        guard let length = numeralLengths[word.lowercased()] else { continue }
+        headsRead += 1
+        let next = index + 1 < numeralWords.count ? numeralWords[index + 1] : ""
+        if next.wholeMatch(of: /[IVXlL1|]{0,3}[IVXlL1|T]/) == nil || next.count < length {
+            numeralsCut.append("\(word) \(next)")
+        }
+    }
+    if headsRead < 3 {
+        failures.append("ocrrepairs: Vision read only \(headsRead) of p1's 7 numeral lines (rebuild and rerun; see PDFOCR.swift)")
+    }
+    if numeralsCut.count > 1 {
+        failures.append("ocrrepairs: p1's line-final Roman numerals are cut (\(headsRead) lines read): \(numeralsCut)")
+    }
+
+    // p2-p3: the watermark (read on both pages) goes; the sideways title
+    // beside it on p3 stays.
+    if !lines.contains(where: { $0.contains("BERTHS") }) {
+        failures.append("ocrrepairs: the sideways title 'BERTHS' beside the watermark is lost")
+    }
+    if lines.contains(where: { $0.contains("SPECIM") || isWatermarkPiece($0) }) {
+        failures.append("ocrrepairs: the diagonal 'SPECIMEN' watermark is in the text")
+    }
+
+    // p4: the prose under the uncaptioned figure is one paragraph, its
+    // line starting "Figure 3." included, and stays out of any figure
+    // quote; the centred two-line caption is one caption.
+    let prose = lines.filter { $0.localizedCaseInsensitiveContains("shown in") }
+    if prose.count != 1 || prose.contains(where: { !$0.localizedCaseInsensitiveContains("inner channel") || $0.hasPrefix(">") }) {
+        failures.append("ocrrepairs: the paragraph that wraps onto a line starting 'Figure 3.' is split or moved into a figure")
+    }
+    if !lines.contains(where: { $0.contains("Ferry routes across the bay") && $0.contains("winter route") }) {
+        failures.append("ocrrepairs: the two-line centred caption 'Figure 2: ...' is not one caption")
+    }
+    print("ocrrepairs: \(headsRead - numeralsCut.count) of \(headsRead) line-final numerals kept; watermark, sideways title, figure prose and caption checked")
+} catch {
+    failures.append("ocrrepairs: \(error.localizedDescription)")
+}
+
+// ===== handwriting drawn as vector ink =====
+// handwriting.pdf (tools/gen-handwriting.swift): p1-p2 are ink pages
+// (glyph outlines of a handwriting font, jittered, one path per contour);
+// p3 is printed text converted to outlines and p4 p1's font without the
+// jitter, both of which must not count as ink. p1's ▷ bullets are drawn
+// as one pen stroke each, which Vision reads as "D", as it reads the
+// real notes' ▷: OCRHandDrawnBullets must make them list items. With
+// images on, no page gets a page image: the PDF holds no pictures.
+print("\n===== handwriting (vector ink) =====")
+do {
+    let url = samplesDir.appendingPathComponent("handwriting.pdf")
+    let md = try await ConversionEngine.convert(fileAt: url, type: .pdf).markdown
+    print(md, terminator: "")
+    let lines = md.components(separatedBy: "\n")
+    let items = ["Seed trays", "Bean poles", "Compost heap", "Pruning"]
+    // p1's items as nested list items, once each. p4 (not ink) keeps its
+    // "D" lines: a second set of items means the census took p4 for ink.
+    // (p3 holds no bullet look-alikes, so its census result doesn't show
+    // in the text.)
+    let itemLines = lines.filter { line in line.hasPrefix("  - ") && items.contains { line.contains($0) } }
+    let listed = items.filter { item in itemLines.contains { $0.contains(item) } }.count
+    let phrases = ["Garden Planning", "Soil and Weather", "water the new rows", "library opens"]
+    let found = phrases.filter { md.contains($0) }.count
+    print("handwriting: \(listed)/\(items.count) hand-drawn bullets listed, \(found)/\(phrases.count) phrases")
+    if listed < items.count - 1 { failures.append("handwriting: only \(listed)/\(items.count) hand-drawn bullets became list items") }
+    if itemLines.count > items.count {
+        failures.append("handwriting: \(itemLines.count) item lines; p4's printed 'D' lines became list items (the census took p4 for ink)")
+    }
+    if found < phrases.count - 1 { failures.append("handwriting: only \(found)/\(phrases.count) phrases read") }
+} catch {
+    failures.append("handwriting: \(error.localizedDescription)")
+}
+_ = await runImageCheck("handwriting.pdf", expectAssets: 0, expectLinks: 0)
 
 // ===== zip combined-document assertions =====
 print("\n===== zip structure =====")

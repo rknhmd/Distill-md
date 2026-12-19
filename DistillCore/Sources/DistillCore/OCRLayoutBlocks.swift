@@ -34,6 +34,7 @@ nonisolated enum OCRBlockKind: Sendable, Equatable {
     case heading(level: Int)
     case listItem(level: Int)
     case table
+    case figure
 }
 
 nonisolated enum OCRBlockClassifier {
@@ -53,6 +54,15 @@ nonisolated enum OCRBlockClassifier {
     static let centredHeadingMinimumIndentInBodyLines: CGFloat = 2
     /// "8-2-1" is depth 3 and becomes "####". Markdown stops at six.
     static let maximumHeadingLevel = 6
+    /// A section the document's outline confirms (its first sub-clause
+    /// comes next, see OCRDocumentOutline) may have a title as long as
+    /// two heading lines (180 characters, 20 words), and it has no width
+    /// gate: a line that runs to the margin wraps, and its two lines are
+    /// judged together (kind(of:)). Measured on the 66-page consultation:
+    /// its longest section title has 18 words and 112 characters over two
+    /// lines; three others fit the word limit but fill 60-69% of the
+    /// text column with their clause number.
+    static let sectionTitleLines = 2
 
     /// Size-based ("#") headings need ALL of these. Measured on the
     /// failing document and the regression set: height alone flagged a
@@ -87,16 +97,25 @@ nonisolated enum OCRBlockClassifier {
     /// -> 2, "8-2 Storage Rules" -> 3, "8-2-1 ..." -> 4, "IV. RESULTS" -> 2.
     /// Nil when it isn't one. With a `box` and `region`, the width gate
     /// applies too.
-    static func numberedHeadingLevel(_ text: String, box: OCRBox?, region: OCRRegion?,
+    static func numberedHeadingLevel(_ text: String, page: Int, box: OCRBox?, region: OCRRegion?,
                                      context: OCRDocumentContext) -> Int? {
         let title = text.trimmingCharacters(in: .whitespaces)
-        guard (headingMinimumCharacters...headingMaximumCharacters).contains(title.count),
+        let standing = context.outline.standing(of: title, page: page)
+        let titleLines = standing == .section ? sectionTitleLines : 1
+        guard (headingMinimumCharacters...headingMaximumCharacters * titleLines).contains(title.count),
               let last = title.last, !".,;:?!".contains(last),     // a sentence or a lead-in, not a title
               OCRLayoutPatterns.twoLetters.matches(title),
               OCRLayoutPatterns.caption.prefixMatch(in: title) == nil,
-              title.split(separator: " ").count <= headingMaximumWords else { return nil }
+              title.split(separator: " ").count <= headingMaximumWords * titleLines else { return nil }
 
-        if let box, let region, let regionWidth = region.width, box.width > headingMaximumWidthFraction * regionWidth {
+        if let box, let region, standing == .section {
+            // A section's title may be wide, but a line that runs to the
+            // margin wraps: its next line is part of the title.
+            if let margin = region.rightMargin, box.x1 >= margin - OCRLayout.alignTolerance * context.bodyHeight {
+                return nil
+            }
+        } else if let box, let region, let regionWidth = region.width,
+                  box.width > headingMaximumWidthFraction * regionWidth {
             let regionCentre = region.left + regionWidth / 2
             let isCentred = abs((box.x0 + box.x1) / 2 - regionCentre) <= centredHeadingToleranceInBodyLines * context.bodyHeight
                 && box.x0 > region.left + centredHeadingMinimumIndentInBodyLines * context.bodyHeight
@@ -104,12 +123,19 @@ nonisolated enum OCRBlockClassifier {
         }
 
         if let match = OCRLayoutPatterns.sectionNumber.prefixMatch(in: title),
-           let numberRange = Range(match.range(at: 1), in: title) {
+           let numberRange = Range(match.range(at: 1), in: title),
+           let titleRange = Range(match.range, in: title) {
             let depth = title[numberRange].split(whereSeparator: { $0 == "." || $0 == "-" }).count
             let trailing = Range(match.range(at: 2), in: title).map { String(title[$0]) }
-            // A single number needs its period: "3 Foo" and "1) foo"
-            // are list items far more often than headings.
-            if depth == 1 && trailing != "." { return nil }
+            if standing == nil {
+                // Without the outline's backing, a title must start with
+                // a capital ("2-1 4G: ..." is a clause), and a single
+                // number needs its period: "3 Foo", "1) foo" and "7- Should
+                // the ferry" are list items and questions far more often
+                // than headings.
+                let titleStartsWithDigit = title[titleRange.upperBound...].first?.isNumber ?? false
+                if titleStartsWithDigit || trailing == "-" || (depth == 1 && trailing != ".") { return nil }
+            }
             return min(maximumHeadingLevel, depth + 1)
         }
         if OCRLayoutPatterns.romanSection.prefixMatch(in: title) != nil { return 2 }
@@ -120,15 +146,20 @@ nonisolated enum OCRBlockClassifier {
 
     static func kind(of block: OCRLayoutBlock, context: OCRDocumentContext) -> OCRBlockKind {
         if block.table != nil { return .table }
+        if block.figure != nil { return .figure }
         if let level = block.listLevel { return .listItem(level: level) }
         if block.lines.count == 1, let level = block.headingLevel { return .heading(level: level) }
 
-        // A numbered heading over two lines (the join ladder only lets a
+        // A numbered heading over two lines. The join ladder only lets a
         // centred continuation through, so the second line is not a
-        // lowercase tail).
-        if block.lines.count == 2, !(block.lines[1].text.first?.isLowercase ?? false),
+        // lowercase tail; but a section the outline confirms may wrap
+        // anywhere ("...for the" / "harbour ferries)"), since its
+        // first line had no heading level to stop the join.
+        if block.lines.count == 2,
+           context.outline.standing(of: block.lines[0].text, page: block.lines[0].page) == .section
+            || !(block.lines[1].text.first?.isLowercase ?? false),
            OCRLayoutPatterns.headingStart.prefixMatch(in: block.lines[0].text) != nil,
-           let level = numberedHeadingLevel(block.lines[0].text + " " + block.lines[1].text,
+           let level = numberedHeadingLevel(block.lines[0].text + " " + block.lines[1].text, page: block.lines[0].page,
                                             box: nil, region: nil, context: context) {
             return .heading(level: level)
         }
@@ -165,6 +196,8 @@ nonisolated enum OCRBlockRenderer {
         switch kind {
         case .table:
             return block.table ?? ""                  // stage 2's table, exactly as built
+        case .figure:
+            return block.figure.map(OCRFigureLayout.markdown) ?? ""
         case .heading(let level):
             return String(repeating: "#", count: level) + " "
                 + joinedText(of: block, context: context).replacingOccurrences(of: "\n", with: " ")

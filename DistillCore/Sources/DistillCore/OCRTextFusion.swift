@@ -41,6 +41,28 @@ nonisolated enum OCRTextFusion {
         return extra.isEmpty ? ocrPage.blocks : ocrPage.blocks + [.lines(extra)]
     }
 
+    /// The bounds of the page's tagged figures, normalized like Vision's
+    /// boxes. PDFKit's text layer holds one U+FFFC (object replacement
+    /// character) for each /Figure of a tagged PDF, and that selection
+    /// line carries the figure's bounds (measured: 9 of 9 figures on two
+    /// words-as-images documents, pictures and vector drawings alike;
+    /// an untagged PDF's pictures get none). OCRFigureLayout takes the
+    /// lines inside them out of the text flow.
+    static func figureBoxes(of page: PDFPage, renderedSize: CGSize) -> [CGRect] {
+        guard renderedSize.width > 0, renderedSize.height > 0 else { return [] }
+        return autoreleasepool {
+            guard let selection = page.selection(for: page.bounds(for: .mediaBox)) else { return [] }
+            let toRendered = page.transform(for: .mediaBox)      // as in uncoveredTextLayerLines
+            return selection.selectionsByLine().compactMap { line -> CGRect? in
+                let scalars = (line.string ?? "").unicodeScalars.filter { !$0.properties.isWhitespace }
+                guard !scalars.isEmpty, scalars.allSatisfy({ $0 == "\u{FFFC}" }) else { return nil }
+                let rect = line.bounds(for: page).applying(toRendered)
+                return CGRect(x: rect.minX / renderedSize.width, y: rect.minY / renderedSize.height,
+                              width: rect.width / renderedSize.width, height: rect.height / renderedSize.height)
+            }
+        }
+    }
+
     /// The text-layer lines (PDFKit's selectionsByLine, U+FFFC removed)
     /// that no OCR line covers, as OCRLines in the same coordinates as
     /// Vision's boxes. Lines inside a table are skipped, so nothing is
